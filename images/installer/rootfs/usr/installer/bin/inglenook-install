@@ -53,9 +53,7 @@ mkdir -p "$RUN"
 # find_image's vfat mounts: step 7 unmounts them on the way through; an earlier
 # exit (a refusal, a crash) would leave them mounted, and they pile up when the
 # script is run again in the same initrd.
-# the marker means the FIDO2 section stopped the console readers (the shells,
-# the agent); a crash mid-section must not leave the stick without a shell.
-trap '[ -f "$RUN/console-taken" ] && fido2_console_restore; for m in "$RUN"/src*; do [ -d "$m" ] && mountpoint -q "$m" 2>/dev/null && umount "$m" 2>/dev/null || true; done' EXIT
+trap 'for m in "$RUN"/src*; do [ -d "$m" ] && mountpoint -q "$m" 2>/dev/null && umount "$m" 2>/dev/null || true; done' EXIT
 
 say()  { printf '\n==> %s\n' "$*"; }
 warn() { printf '\nWARNING: %s\n' "$*" >&2; }
@@ -419,38 +417,15 @@ ROOTPART=/dev/disk/by-partlabel/root
 # for it and fails, unless another working key (the TPM) unlocks first; the
 # volume key is fetched through the same method the volume is sealed with
 # (--unlock-tpm2-device=auto or --unlock-empty), and the key's PIN, when it has
-# one, is asked through ask-password on the console.
+# one, is asked on the console (see below: a direct TTY prompt).
 fido2_devices() { systemd-cryptenroll --fido2-device=list 2>/dev/null | grep '^/dev/hidraw' || true; }
-# The console shells (inglenook-shell on the keyboard console,
-# inglenook-shell-serial on the serial one, when it runs) and the console
-# agent (systemd-ask-password-console) all read the console the FIDO2 prompt
-# lands on. The FIDO2 PIN prompt (ask-password) reads one character at a
-# time, so with a second reader around the keystrokes split between the two
-# and the PIN arrives garbled. Stop all of them for the duration of the
-# enrolment and start a replacement agent on this script's own TTY: the
-# console agent binds to /dev/console (the serial port when the addon is
-# active), which is the wrong terminal for a user on the keyboard. The
-# marker and pid file let a crash restore everything through the EXIT trap.
-fido2_console_takeover() {
-  touch "$RUN/console-taken"
-  systemctl stop inglenook-shell.service inglenook-shell-serial.service systemd-ask-password-console.service 2>/dev/null || true
-  # The console agent binds to /dev/console (the last console=, i.e. the
-  # serial port when the serial addon is active). If the user is on a
-  # different TTY, the PIN prompt would never reach them. Start a
-  # replacement on this script's own TTY (the agent's default: the current
-  # tty inherited from the shell).
-  systemd-tty-ask-password-agent --watch &
-  echo $! > "$RUN/ask-password-agent-pid"
-}
-fido2_console_restore() {
-  if [ -f "$RUN/ask-password-agent-pid" ]; then
-    kill "$(cat "$RUN/ask-password-agent-pid")" 2>/dev/null
-    wait 2>/dev/null
-    rm -f "$RUN/ask-password-agent-pid"
-  fi
-  rm -f "$RUN/console-taken"
-  systemctl start systemd-ask-password-console.service inglenook-shell.service inglenook-shell-serial.service 2>/dev/null || true
-}
+# The FIDO2 key's PIN, when it has one, is written by cryptenroll directly to
+# the user's console: a direct TTY prompt to the process's controlling terminal
+# (this script's, inherited from the console shell), not the ask-password agent
+# protocol - so no agent and no console juggling is involved or needed. (The
+# shell must never be stopped to "give the console to cryptenroll": the shell
+# is the session leader of this TTY, so stopping it hangs the tty up under the
+# script and the direct prompt never reaches the screen - it just hangs.)
 wait_for_fido2() {
   local n=0 reply
   if [ -n "${INSTALL_YES:-}" ]; then
@@ -471,16 +446,7 @@ enroll_volumes_fido2() {
   local vols=$1 vol part method failed=0
   [[ -n $vols ]] || return 0
   say "Enrolling the FIDO2 security key: $vols"
-  if [ -z "${INSTALL_YES:-}" ]; then
-    # Interactive: take the console up front - the person is told to insert
-    # the key, and the PIN prompt below must own it alone.
-    fido2_console_takeover
-    printf '  (the console shell is stopped while the key is enrolled)\n'
-  fi
   if wait_for_fido2; then
-    # Unattended, a key was found: the console is still up, and the PIN
-    # prompt must not share it (the keystrokes would split between the two).
-    [ -f "$RUN/console-taken" ] || fido2_console_takeover
     fido2_devices | sed 's/^/  /'
     for vol in $vols; do
       if [ "$vol" = root ]; then part=$ROOTPART; method=--unlock-empty
@@ -495,11 +461,8 @@ enroll_volumes_fido2() {
       fi
     done
     [ $failed = 0 ] && FIDO2_ENROLLED=1
-    fido2_console_restore
   else
     warn "No FIDO2 key present: the volumes keep only their current keys (a key can be enrolled later with systemd-cryptenroll, run0)."
-    # The unattended no-key path never stopped the console: nothing to restore.
-    if [ -f "$RUN/console-taken" ]; then fido2_console_restore; fi
     return 1
   fi
 }

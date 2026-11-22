@@ -211,12 +211,11 @@ exist and are still closed: the installer waits for the key — a short poll whe
 unattended (`INSTALL_YES=1`), until it is inserted or `skip` is typed otherwise —
 and runs `systemd-cryptenroll --fido2-device=auto` on each volume it is offered
 for: `--unlock-tpm2-device=auto` on the TPM-sealed /var, `--unlock-empty` on the
-empty-key volumes. The key's PIN, when it has one, is asked through ask-password (keystrokes
-would split between readers), so the installer stops the console shells and
-agent and starts a replacement agent on the script's own TTY (the default
-binds to /dev/console — with the serial addon, the serial port); the services
-come back after the enrolment - unattended, only when a key actually shows up,
-so an install without one keeps the consoles up the whole time.
+empty-key volumes. The key's PIN, when it has one, is written by cryptenroll
+directly to the user's console: a direct TTY prompt to the process's controlling
+terminal (the script's, inherited from the console shell), not the ask-password
+agent protocol — so no agent or console juggling is involved, and the shells
+run on for the whole install.
 
 What the key ends up unlocking is fixed by the boot path, so the installer only
 offers it where the boot path would actually try it:
@@ -269,7 +268,7 @@ unbootable — the volume, not the system, is the loss.
   installer tool runs.
 - `images/test/install-from-stick.sh`: the whole install onto a disk that holds old data, a first
   user, the stick pulled over QMP as soon as it is no longer needed, then the disk booted
-  alone: a shell on each console before and after the FIDO2 section (serial while the
+  alone: a shell on each console for the whole install (serial while the
   stick's addon is on it); root and /var in the state the chosen `ENCRYPT=tpm2|luks|none`
   promises (TPM2 token, empty slot, or plain), /var is XFS, the serial-console addon on
   the ESP (auto-answered by `INSTALL_YES=1`), the account in `wheel` takes the password
@@ -327,12 +326,16 @@ other scripts) is more robust (it also works if the installer is backgrounded)
 and consistent with the first-boot wizard. By extension: the `ask`/`yes_no`
 questions.
 
-**The FIDO2 console blackout** — the console shells are stopped for the whole
-FIDO2 section (in an interactive install, including the wait for the key): the
-installer's own `read` and cryptenroll's ask-password would otherwise share
-the console with the parent shell, and the keystrokes would split between
-readers. b041a64 already fixed the prompt channel (a replacement ask-password
-agent on the script's TTY); what remains is the blackout itself.
+**The FIDO2 PIN prompt is a direct TTY read, and the shells must stay up** —
+the prompt is written by cryptenroll to its own controlling terminal (the
+script's, inherited from the console shell), so an earlier "console blackout"
+that stopped the shells to give it the console was built on a wrong premise
+(no other reader ever shares the console while the script runs) and, worse,
+killed the session leader: stopping the shell's session hangs the tty up under
+the script, `open("/dev/tty")` fails, and the direct prompt never reaches the
+screen. The installer therefore never touches the shells or any ask-password
+agent for it (an agent only reacts to files under /run/systemd/ask-password,
+which this prompt never creates).
 
 **Upstream: homed's `perMachine: null`** — a record without the field breaks
 `homectl update --fido2-device=` ("Object field 'perMachine' has wrong type

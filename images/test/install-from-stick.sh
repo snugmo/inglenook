@@ -108,11 +108,10 @@ shells_up() { run 20 'a=$(systemctl is-active inglenook-shell); b=$(systemctl is
 shells_up | tail -1 | grep -qx up \
   && ok "the installer has a shell on the keyboard and the serial console" || bad "the installer's per-console shells are not both up"
 run 20 "(INSTALL_DISK=/dev/vda INSTALL_ROOT_SIZE=${ROOT_SIZE:-8G} INSTALL_ENCRYPT=$ENCRYPT INSTALL_RECOVERY_KEY=0 INSTALL_USER=alice INSTALL_TOKEN=1 INSTALL_REALNAME='Alice Example' INSTALL_USER_PASSWORD='correct horse battery' INSTALL_YES=1 INSTALL_NO_REBOOT=1${TPM2_PIN:+ INSTALL_TPM2_PIN=yes INSTALL_TPM2_PIN_VALUE=$TPM2_TESTPIN}${FIDO2:+ INSTALL_FIDO2=1}${INSTALL_DEBUG:+ INSTALL_DEBUG=1} setsid inglenook-install > /tmp/install.log 2>&1 &)" >/dev/null
-# The FIDO2 section stops the console shells while the key is enrolled (the
-# PIN prompt must not share the console); it leaves them running when no key
-# shows up. A serial command that lands in a dead shell never emits its end
-# marker, so before the long wait, poll with short commands that tolerate the
-# dead shells until both are active (no key: they never go down, first check wins).
+# The FIDO2 section runs on the console the user is on: the PIN prompt is a
+# direct TTY read by cryptenroll (no agent), and the console shells keep
+# running through it, so both are active at all times here. The serial
+# command below only needs them up before the long wait.
 if [[ ${FIDO2:-0} == 1 ]]; then
   for _ in $(seq 40); do
     out=$(shells_up 2>&1) || true
