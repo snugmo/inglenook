@@ -40,6 +40,19 @@ mount its disks (dm-crypt, TPM, FIDO2 libraries, HID modules) belongs in the boo
 (`images/initrd/mkosi.conf`), not here.** Hardware support the installer needs beyond that
 (modules) would be another addon with a `.uname`.
 
+The addon's `.cmdline` also sets `rd.systemd.gpt_auto=0`, which turns off the initrd's
+gpt-auto generator. Without it, a disk holding a **previously-installed** Inglenook (a
+`crypto_LUKS` root) makes the generator emit a `systemd-cryptsetup@root.service`
+(`Before=cryptsetup.target`), and that unit sits in the installer target's dependency chain
+(`Requires=basic.target` → `sysinit.target` → `Wants=cryptsetup.target`): the unit tries to
+unlock the old LUKS root — its TPM seal belongs to a different UKI, so it hangs — and the
+hang holds `cryptsetup.target` (and hence the whole chain) so the installer shells never
+start. The generator is the linchpin; the installer itself never needs it, opening its own
+LUKS volumes and mounting the ESP itself. Disabling the generator wholesale also skips its
+`/sysroot` mount and its early ESP mount (`/sysefi/`); the installer uses neither. The karg
+only ever appears on a **stick** boot (the addon lives on the stick's FAT32), so an
+installed system's normal boot keeps gpt-auto on (docs/encryption.md).
+
 `build-addon.sh` also writes `/usr/installer/variant` into the overlay: the **image
 variant** (`tpm2` or `no-tpm`) the stick was built from. It comes from the image's
 `io.github.snugmo.inglenook.variant` label (set by `images/build.sh` from its `VARIANT`

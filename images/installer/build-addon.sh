@@ -19,6 +19,20 @@
 # encryption options. The no-tpm image's initrd (which this addon is layered
 # over) carries the matching root-unlock drop-in, so the two must agree:
 # stick.sh passes the variant it read from the image's label.
+#
+# The .cmdline also disables gpt-auto (rd.systemd.gpt_auto=0). The installer
+# runs in the initrd as a root shell (rd.systemd.unit=), but the initrd's
+# gpt-auto generator would still see a previously-installed LUKS root on the
+# disk and generate a systemd-cryptsetup@root.service (Before=cryptsetup.
+# target), which sits in the dependency chain of inglenook-installer.target
+# (Requires=basic.target -> sysinit.target -> Wants=cryptsetup.target). That
+# unit tries to unlock the old LUKS root and hangs (its TPM seal belongs to a
+# different UKI), so cryptsetup.target never reaches active and the installer
+# shells never start. Disabling gpt-auto wholesale also skips its /sysroot
+# mount and its early ESP mount (/sysefi/); the installer never uses either
+# (it opens its own LUKS volumes and mounts the ESP itself, see inglenook-
+# install). The karg only appears on a stick boot (the addon is on the stick's
+# FAT32), so an installed system's normal boot keeps gpt-auto on.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -65,5 +79,5 @@ printf '%s\n' "$VARIANT" > "$tmp/overlay/usr/installer/variant"
 
 mkdir -p "$(dirname "$out")"
 ukify build --stub /usr/lib/systemd/boot/efi/addonx64.efi.stub \
-  --cmdline 'rd.systemd.unit=inglenook-installer.target' \
+  --cmdline 'rd.systemd.unit=inglenook-installer.target rd.systemd.gpt_auto=0' \
   --initrd "$tmp/installer.cpio.zst" --output "$out"
