@@ -109,9 +109,10 @@ shells_up | tail -1 | grep -qx up \
   && ok "the installer has a shell on the keyboard and the serial console" || bad "the installer's per-console shells are not both up"
 run 20 "(INSTALL_DISK=/dev/vda INSTALL_ROOT_SIZE=${ROOT_SIZE:-8G} INSTALL_ENCRYPT=$ENCRYPT INSTALL_RECOVERY_KEY=0 INSTALL_USER=alice INSTALL_TOKEN=1 INSTALL_REALNAME='Alice Example' INSTALL_USER_PASSWORD='correct horse battery' INSTALL_YES=1 INSTALL_NO_REBOOT=1${TPM2_PIN:+ INSTALL_TPM2_PIN=yes INSTALL_TPM2_PIN_VALUE=$TPM2_TESTPIN}${FIDO2:+ INSTALL_FIDO2=1}${INSTALL_DEBUG:+ INSTALL_DEBUG=1} setsid inglenook-install > /tmp/install.log 2>&1 &)" >/dev/null
 # The FIDO2 section runs on the console the user is on: the PIN prompt is a
-# direct TTY read by cryptenroll (no agent), and the console shells keep
-# running through it, so both are active at all times here. The serial
-# command below only needs them up before the long wait.
+# direct TTY read by cryptenroll, and while the LUKS setup runs the
+# ask-password agent is stopped so it cannot swallow the keystrokes - but the
+# console shells keep running the whole time, so both are active at all times
+# here. The serial command below only needs them up before the long wait.
 if [[ ${FIDO2:-0} == 1 ]]; then
   for _ in $(seq 40); do
     out=$(shells_up 2>&1) || true
@@ -130,10 +131,10 @@ n=$(run 30 'udevadm settle; lsblk -dno TRAN | grep -c usb || true' | tail -1)
 
 run 3600 'until grep -qE "^==> Installation complete[.]|^ERROR:" /tmp/install.log; do sleep 2; done; grep -E "^==>|^ERROR:|^WARNING:|^    credential:|Installation complete[.]" /tmp/install.log' | tee phases.txt
 grep -q "^==> Installation complete[.]" phases.txt && ok "inglenook-install finished without the stick" || { bad "the install did not finish"; run 30 'tail -40 /tmp/install.log' ; }
-# the FIDO2 section leaves the console shells stopped if a key was enrolled
-# (it restores them on its way out); they must be back after it.
+# the FIDO2 section may have stopped the ask-password agent (it restores it
+# on its way out); the shells must have stayed up and must still be up.
 shells_up | tail -1 | grep -qx up \
-  && ok "the console shells are back after the FIDO2 section" || bad "a console shell did not come back after the FIDO2 section"
+  && ok "the console shells are still up after the FIDO2 section" || bad "a console shell went down during the FIDO2 section"
 # (ACPI powerdown does nothing here: the initrd has no logind to handle the button)
 run 20 '(setsid systemctl poweroff >/dev/null 2>&1 &)' >/dev/null || true
 for _ in $(seq 120); do kill -0 "$(cat qemu.pid)" 2>/dev/null || break; sleep 1; done

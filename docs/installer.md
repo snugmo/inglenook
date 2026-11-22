@@ -212,10 +212,14 @@ unattended (`INSTALL_YES=1`), until it is inserted or `skip` is typed otherwise 
 and runs `systemd-cryptenroll --fido2-device=auto` on each volume it is offered
 for: `--unlock-tpm2-device=auto` on the TPM-sealed /var, `--unlock-empty` on the
 empty-key volumes. The key's PIN, when it has one, is written by cryptenroll
-directly to the user's console: a direct TTY prompt to the process's controlling
-terminal (the script's, inherited from the console shell), not the ask-password
-agent protocol — so no agent or console juggling is involved, and the shells
-run on for the whole install.
+directly to the user's console: a direct TTY prompt to the script's controlling
+terminal (inherited from the console shell). The installer stops the
+ask-password agent from the wipe step to the end of the run (the EXIT trap
+puts it back): the agent is a second reader of the console and swallows
+keystrokes meant for the PIN. The console shells keep running, though — the
+script runs in the keyboard shell's session, so stopping that shell (the
+session leader) hangs the terminal up under the script and no prompt could be
+shown at all.
 
 What the key ends up unlocking is fixed by the boot path, so the installer only
 offers it where the boot path would actually try it:
@@ -268,7 +272,8 @@ unbootable — the volume, not the system, is the loss.
   installer tool runs.
 - `images/test/install-from-stick.sh`: the whole install onto a disk that holds old data, a first
   user, the stick pulled over QMP as soon as it is no longer needed, then the disk booted
-  alone: a shell on each console for the whole install (serial while the
+  alone: a shell on each console for the whole install (the ask-password agent
+  is down during the LUKS setup, the shells never are; serial while the
   stick's addon is on it); root and /var in the state the chosen `ENCRYPT=tpm2|luks|none`
   promises (TPM2 token, empty slot, or plain), /var is XFS, the serial-console addon on
   the ESP (auto-answered by `INSTALL_YES=1`), the account in `wheel` takes the password
@@ -326,16 +331,17 @@ other scripts) is more robust (it also works if the installer is backgrounded)
 and consistent with the first-boot wizard. By extension: the `ask`/`yes_no`
 questions.
 
-**The FIDO2 PIN prompt is a direct TTY read, and the shells must stay up** —
-the prompt is written by cryptenroll to its own controlling terminal (the
-script's, inherited from the console shell), so an earlier "console blackout"
-that stopped the shells to give it the console was built on a wrong premise
-(no other reader ever shares the console while the script runs) and, worse,
-killed the session leader: stopping the shell's session hangs the tty up under
-the script, `open("/dev/tty")` fails, and the direct prompt never reaches the
-screen. The installer therefore never touches the shells or any ask-password
-agent for it (an agent only reacts to files under /run/systemd/ask-password,
-which this prompt never creates).
+**The FIDO2 PIN prompt and the ask-password agent** — the prompt is a direct
+TTY read by cryptenroll (its controlling terminal, the script's). The
+ask-password agent is a *second* reader of that same console, and while the
+prompt is on the screen it swallows keystrokes meant for the PIN (reported:
+impossible to type). The installer therefore stops the console ask-password
+agent from the wipe step to the end of the run (restored by the EXIT trap) —
+but never the console shells: the script runs in the keyboard shell's session,
+so stopping that shell (the session leader) hangs the terminal up under the
+script and no prompt could be shown at all. An earlier fix tried exactly that
+shell-stop and produced a "stuck at enrolment" hang; this is the minimal
+version of the same idea (stop only the agent).
 
 **Upstream: homed's `perMachine: null`** — a record without the field breaks
 `homectl update --fido2-device=` ("Object field 'perMachine' has wrong type

@@ -52,12 +52,27 @@ MIN_VAR_GIB=2
 mkdir -p "$RUN"
 # find_image's vfat mounts: step 7 unmounts them on the way through; an earlier
 # exit (a refusal, a crash) would leave them mounted, and they pile up when the
-# script is run again in the same initrd.
-trap 'for m in "$RUN"/src*; do [ -d "$m" ] && mountpoint -q "$m" 2>/dev/null && umount "$m" 2>/dev/null || true; done' EXIT
+# script is run again in the same initrd. The console ask-password agent is
+# stopped before the LUKS setup (ask_agents_off); either exit path puts it back.
+trap 'ask_agents_on; for m in "$RUN"/src*; do [ -d "$m" ] && mountpoint -q "$m" 2>/dev/null && umount "$m" 2>/dev/null || true; done' EXIT
 
 say()  { printf '\n==> %s\n' "$*"; }
 warn() { printf '\nWARNING: %s\n' "$*" >&2; }
 die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+# The console ask-password agent (systemd-ask-password-console, started on
+# demand by its .path unit when an ask file appears) is an extra reader of the
+# console the LUKS/FIDO2 prompts land on; while the installer's own prompt
+# (cryptenroll reads the controlling terminal one character at a time) is on
+# the screen, an agent reading the same console swallows keystrokes and the
+# PIN cannot be typed. The console *shells* stay up: the script runs in the
+# keyboard shell's session, so stopping the shell (the session leader) would
+# hang the terminal up under the script and no prompt could be shown at all.
+# Both the .path and the .service are stopped - stopping only the service
+# would let the .path restart it the moment an ask file appears.
+# ask_agents_off is idempotent (a no-op if neither is running); the EXIT trap
+# restores them on every exit path.
+ask_agents_off() { systemctl stop systemd-ask-password-console.path systemd-ask-password-console.service 2>/dev/null || true; }
+ask_agents_on()  { systemctl start systemd-ask-password-console.path systemd-ask-password-console.service 2>/dev/null || true; }
 # ask VAR "question" [default]: leaves VAR alone when it is already set.
 ask() {
   local var=$1 prompt=$2 def=${3:-} reply
@@ -363,6 +378,13 @@ else
 fi
 
 # --- 6. Wipe and partition ------------------------------------------------------------------------
+# The LUKS setup below asks the user questions on the console (the FIDO2 PIN,
+# the recovery key). The console ask-password agent must be out of the way
+# for that: it is a second reader of the same console and swallows keystrokes
+# meant for the prompt. Stopped here, before any LUKS setup, and restored by
+# the EXIT trap on every exit path.
+ask_agents_off
+
 say "Erasing $DISK"
 for p in $(lsblk -rpno PATH,TYPE "$DISK" | awk '$2 == "part" { print $1 }'); do wipefs -a -q "$p" || true; done
 sgdisk -Z -q "$DISK" >/dev/null 2>&1 || true
@@ -421,11 +443,13 @@ ROOTPART=/dev/disk/by-partlabel/root
 fido2_devices() { systemd-cryptenroll --fido2-device=list 2>/dev/null | grep '^/dev/hidraw' || true; }
 # The FIDO2 key's PIN, when it has one, is written by cryptenroll directly to
 # the user's console: a direct TTY prompt to the process's controlling terminal
-# (this script's, inherited from the console shell), not the ask-password agent
-# protocol - so no agent and no console juggling is involved or needed. (The
-# shell must never be stopped to "give the console to cryptenroll": the shell
-# is the session leader of this TTY, so stopping it hangs the tty up under the
-# script and the direct prompt never reaches the screen - it just hangs.)
+# (this script's, inherited from the console shell). The ask-password agents
+# were stopped before the wipe (ask_agents_off) - while the prompt is on the
+# screen they could otherwise read the same console and swallow keystrokes.
+# (The shell must never be stopped to "give the console to cryptenroll": the
+# shell is the session leader of this TTY, so stopping it hangs the tty up
+# under the script and the direct prompt never reaches the screen - it just
+# hangs.)
 wait_for_fido2() {
   local n=0 reply
   if [ -n "${INSTALL_YES:-}" ]; then
