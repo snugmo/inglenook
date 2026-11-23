@@ -212,7 +212,7 @@ RUN dnf -y install --allowerasing \
       # TLS, encryption and ssh login through an OpenID provider
       age gnutls gnutls-utils opkssh opkssh-server \
       # containers, packaging and power
-      container-selinux crun flatpak tuned \
+      container-selinux crun crun-krun flatpak tuned \
       # printing
       cups \
  && dnf clean all
