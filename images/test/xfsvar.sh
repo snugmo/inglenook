@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Opt-in feature check: all of /var on its own XFS partition on a LUKS2 volume
-# (inglenook.var=xfs on the kernel command line). Builds with the switch on,
-# installs with a limited root (--root-size) on a bigger disk, and verifies
+# Feature check: all of /var on its own XFS partition on a LUKS2 volume.
+# Installs with a limited root (--root-size) on a bigger disk, and verifies
 # the first-boot /var path: a fresh install made by `bootc install` (no
 # installer) has no var partition, so the initrd's safety net (the
 # inglenook-var-repart.service wrapper) creates it in the free space - sealed

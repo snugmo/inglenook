@@ -1,7 +1,6 @@
 [Unit]
 Description=Unlock the encrypted XFS /var and mount it over the state directory bootc binds there
 DefaultDependencies=no
-ConditionKernelCommandLine=inglenook.var=xfs
 ConditionPathExists=/etc/initrd-release
 # No TPM condition: the volume can also be opened with a FIDO2 token.
 After=tpm2.target

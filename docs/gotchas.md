@@ -62,10 +62,10 @@ wizards.
 The root is LUKS2 (sealed to the TPM on the tpm2 variant, an empty key slot
 on the no-tpm one; docs/installer.md; ext4 inside, because composefs needs
 fs-verity and `mkfs.xfs` has none; bootc also adds an empty unencrypted
-`boot` partition; only the ESP is plain). `inglenook.var=xfs` is in the
-image's default kernel command line, which has no `console=` (a serial
-console comes from the addon on the ESP — docs/encryption.md,
-docs/installer.md). The stick carries the addon for its own boot (without it
+`boot` partition; only the ESP is plain). The image's default kernel command
+line has no `console=` (a serial console comes from the addon on the ESP —
+docs/encryption.md, docs/installer.md). The stick carries the addon for its
+own boot (without it
 the installer has no console on real firmware), the installer asks about it
 and copies it to the installed system's ESP on request (`INSTALL_CONSOLE`;
 `INSTALL_YES=1` answers yes), and `vm.sh install` puts it on every test ESP
@@ -82,8 +82,9 @@ still closed (`INSTALL_FIDO2`; /var in both variants, plus the no-tpm
 variant's empty-key root — the TPM-sealed root is not offered, its gpt-auto
 unit carries no FIDO2 option).
 
-**The initrd services are a first-boot safety net** for systems installed
-without the installer (a plain `bootc install`, which makes no /var):
+**The initrd services are a first-boot safety net** (both run on every boot,
+both no-op when the partition is absent) for systems installed without the
+installer (a plain `bootc install`, which makes no /var):
 `inglenook-var-repart.service` runs the wrapper `/usr/lib/inglenook/var-repart`,
 which runs `systemd-repart` before bootc sets up the root with the definitions
 in `/usr/lib/inglenook/repart.d` (a TPM) or `/usr/lib/inglenook/repart-no-tpm.d`

@@ -538,7 +538,7 @@ ARG COMPOSEFS_DIGEST
 # No console=: a serial console is a UKI addon (images/addons/serial-console.sh),
 # because console=ttyS0 on a machine without a UART starts a serial getty that
 # fails and restarts forever.
-ARG KARGS="rw inglenook.var=xfs"
+ARG KARGS="rw"
 # The initrd's own systemd sets the hostname from *its* os-release before the
 # real root starts, so DEFAULT_HOSTNAME in the image's os-release is not enough;
 # a static /etc/hostname still overrides systemd.hostname=.

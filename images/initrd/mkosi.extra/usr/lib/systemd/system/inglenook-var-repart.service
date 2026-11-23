@@ -1,7 +1,6 @@
 [Unit]
 Description=First-boot safety net: make the XFS /var partition in the free space after the root
 DefaultDependencies=no
-ConditionKernelCommandLine=inglenook.var=xfs
 ConditionPathExists=/etc/initrd-release
 # No TPM condition here: the wrapper picks the definition (sealed to the TPM
 # when there is one, empty key slot otherwise), so the no-TPM path makes a
