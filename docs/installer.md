@@ -165,9 +165,9 @@ Questions whose answer is in the environment are not asked (`INSTALL_DISK`,
 no-tpm one, `INSTALL_RECOVERY_KEY`, `INSTALL_TPM2_PIN=yes|direct|0` (a PIN for
 the TPM seal, below; the value is in `INSTALL_TPM2_PIN_VALUE`),
 `INSTALL_FIDO2=1|0` (a security key for the
-encrypted volumes, below), `INSTALL_TOKEN=1|0` (a FIDO2 key for the first
-user, enrolled at the first boot, below), `INSTALL_CONSOLE=1|0`, `INSTALL_USER`,
-`INSTALL_REALNAME`, `INSTALL_USER_PASSWORD`, `INSTALL_NO_USER=1`, `INSTALL_YES=1`
+encrypted volumes, below), `INSTALL_CONSOLE=1|0`, `INSTALL_USER`,
+`INSTALL_REALNAME`, `INSTALL_USER_PASSWORD` (the first user, created at
+install time, below), `INSTALL_NO_USER=1`, `INSTALL_YES=1`
 (answers yes to every yes/no question, including the console one), `INSTALL_NO_REBOOT=1`,
 `INSTALL_TARGET_IMGREF`, `INSTALL_IMAGE_DIR`); the tests use that.
 
@@ -177,29 +177,30 @@ disk's own /var, so the RAM footprint is only the decompression.
 ## The first user
 
 A fresh install has a locked root account and no regular account at all, so the installer sets up one
-systemd-homed account:
+systemd-homed account, at install time:
 
 - **In the installer:** username, full name (optional) and a password (twice, at least 8 characters).
-  After `bootc install` it writes a `home.create.<name>` credential, a homed JSON user record, into the
-  new system's `/etc/credstore` (that is under `/state/deploy/<digest>/etc` on the root, so it is on the
-  encrypted volume, mode 0600, SELinux-labeled with `setfiles` like the initrd does). The record is in
-  the `wheel` group (so `run0` works), has `/bin/bash` as shell, and holds the password hash plus the
-  password itself in its `secret` section: homed needs the secret to create the home.
-- **On the first boot:** `systemd-homed-firstboot.service` (enabled in the image) runs
-  `homectl firstboot`, which creates the account from the credential without asking, and the drop-in
-  (`10-inglenook.conf`) deletes the `home.create.*` file afterwards. The drop-in clears
+  After `bootc install` it writes the account as a homed record,
+  `/var/lib/systemd/home/<name>.identity` (on the /var volume, so it is encrypted either way), next to
+  the record's registered signing key, `<name>.public` — both root-only, SELinux-labeled with
+  `setfiles` like the initrd does. The record is in the `wheel` group (so `run0` works), has
+  `/bin/bash` as shell, and holds only the password *hash* (the password itself is never written to
+  any file). It is signed with a one-shot ed25519 key that the helper shreds before it exits; the
+  homed daemon accepts a record signed by a registered key, and after the first activation it
+  re-signs the record with its own key, so the account is self-sustaining from then on.
+- **On the first boot:** nothing to do. The homed daemon picks the record up when it starts, and on
+  the user's first login it creates the home (a plain directory: the record says
+  `storage: directory` when the root is encrypted, and the image's `homed.conf` sets
+  `DefaultStorage=directory` otherwise) and re-signs the record. `systemd-homed-firstboot.service`
+  (enabled in the image) is the fallback for an install *without* a first user: its drop-in clears
   `ConditionFirstBoot=` — on an installed system the machine id is already initialized on the first
   real boot (the installer wrote it), so the condition is never true; clearing it also keeps
   `systemd-firstboot.service`, which would prompt for a root password, from ever running — and
-  instead runs when no user record exists (an `ExecCondition` on the `*.identity` files in
-  `/var/lib/systemd/home` — not "the directory is empty": homed keeps its signing keys there).
-  Without a credential (an install that skipped the first user) it prompts on the console for one
-  (username and password; the account joins `wheel`). To add users later from an existing login:
-  `homectl create <name> --member-of=wheel`. The home is a plain directory when the root is
-  encrypted (it already is), homed's default (a LUKS image) when it is not.
+  runs when no user record exists (an `ExecCondition` on the `*.identity` files in
+  `/var/lib/systemd/home` — not "the directory is empty": homed keeps its signing keys there),
+  where it prompts on the console for one (username and password; the account joins `wheel`).
+  To add users later from an existing login: `homectl create <name> --member-of=wheel`.
 - The installer also appends `<name>:524288:65536` to `/etc/subuid` and `/etc/subgid` (rootless podman).
-- Without disk encryption the password sits on the unencrypted disk in `/etc/credstore` until the first
-  boot deletes the file (and stays recoverable from free space); the installer warns about that.
 - Tokens (FIDO2, PKCS#11) for the account: [tokens.md](tokens.md).
 
 ## FIDO2 keys for the encrypted volumes
@@ -297,29 +298,21 @@ unbootable — the volume, not the system, is the loss.
 console shell is an interactive bash: a `!!` in a command is history expansion, so the installer prints
 `ERROR:` / `WARNING:` and never `!!!`.
 
-- **A security key (optional):** the installer asks whether to enrol a FIDO2 key for the user
-  (`INSTALL_TOKEN=1|0` answers it). Enrolling needs homed running, which the initrd does not have, so
-  the installer only leaves the user name in `/etc/inglenook/enroll-token`. On the first boot
-  `inglenook-token-enroll.service` (after the homed wizard, before the login prompts, on the console)
-  asks to insert the key, and - through systemd-ask-password, which owns the console while it runs -
-  for the account password (passed to homectl in `$PASSWORD`) and the key's PIN (set one beforehand,
-  `ykman fido access change-pin`), which it pre-seeds as the `home.token-pin` credential homectl's
-  FIDO2 code reads before it would ask (a wrong pre-seeded PIN locks the token instead of
-  re-prompting; the wizard then asks again and the key needs an unplug/reinsert), and runs
-  `homectl update <user> --fido2-device=auto --fido2-with-client-pin=yes
-  --fido2-with-user-presence=yes`. `s` skips; the marker is removed either way. One key
-  only: each `--fido2-device=` replaces the account's keys (docs/tokens.md). The password keeps working.
-  The test checks the marker and that the unit is enabled; the wizard itself was **not** driven end to
-  end (the tests boot with `inglenook.tokenenroll=no`, as nobody answers the console).
+- **A security key (optional):** the installer does not enrol a FIDO2 key for the user — that needs
+  homed running (the initrd does not have it) and the key in hand while the install is running. The
+  account's key is added later, while logged in: `homectl update <user>
+  --fido2-device=auto --fido2-with-client-pin=yes --fido2-with-user-presence=yes` (the installer's
+  final output prints the command). One key only: each `--fido2-device=` replaces the account's
+  keys, and the password keeps working (docs/tokens.md; token.sh drives the enrolment).
 
 ## Not done yet
 
 **Unattended mode driven by a config file** — the whole flow already runs from
 `INSTALL_*` environment variables (the tests use them); a file on the stick
 (e.g. `/inglenook/install.conf`) mapped to them would let a machine boot from
-the stick and install itself, then reboot into the new system. Open question:
-creating the first user needs the plain password (homed refuses a hash alone,
-gotcha 25), so the unattended flow carries it on the stick until first boot.
+the stick and install itself, then reboot into the new system. (The old open
+question is resolved: the first user's record is a hash, signed with a one-shot
+key, so the plain password never persists anywhere, not even on the stick.)
 
 **Progress feedback inside the long steps** — every step gets a `say` line
 before it; `bootc install` (several minutes) and the image copy are silent
@@ -345,9 +338,8 @@ version of the same idea (stop only the agent).
 
 **Upstream: homed's `perMachine: null`** — a record without the field breaks
 `homectl update --fido2-device=` ("Object field 'perMachine' has wrong type
-null", systemd issue 39599); the installer works around it by injecting
-`perMachine: []` into the first user's credential (token.sh covers the
-installer-shaped record).
+null", systemd issue 39599); the installer's record carries `perMachine: []`
+for that reason (token.sh covers a record with the field).
 
 **Testing the interactive path** — every test answers through the environment;
 the typed prompts are only exercised for refusals (install-safety.sh). A
@@ -356,5 +348,5 @@ questions) would close the gap (`serial-shell.py` is the tool).
 
 Smaller / open-ended: Swap, a PCR policy for the TPM keys, LVM (an addon if
 ever needed), and any test on real hardware. (FIDO2 keys for the *volumes*
-are offered by the installer, above; the account's key is offered at the
-first boot.)
+are offered by the installer, above; the account's key is enrolled manually
+after login, above.)

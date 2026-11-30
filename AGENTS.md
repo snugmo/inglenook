@@ -159,8 +159,8 @@ reasoning) and, where relevant, the topic docs.
    running them must have credentials for the registry.
 3. **No baked-in account.** The image has no regular account (the old `user`,
    UID 1000 shared with the cote workspace images, is gone), no ssh key and no
-   sudo. The first user is a systemd-homed account made from the installer's
-   credential (gotcha 25); homed UIDs are in the 60001-60513 range. Host volume
+   sudo. The first user is a systemd-homed account created by the installer
+   (gotcha 25); homed UIDs are in the 60001-60513 range. Host volume
    mounts must be writable by that user.
 4. **Update, don't reinstall**: deployed hosts are updated with `bootc upgrade`
    (or `bootc switch` to change image). Re-running `bootc install` on an
@@ -296,12 +296,15 @@ reasoning) and, where relevant, the topic docs.
     encryption modes offered and the root-unlock drop-in; the addon's package
     overlay must stay byte-identical to the boot initrd (the overlay's bootc
     is pinned to the initrd's version). Details: docs/gotchas.md.
-25. **The first user.** Root is locked, so `inglenook-install` writes a
-    `home.create.<name>` credential (a homed record: `memberOf: [wheel]`, the
-    password hash and the plain password in `secret` — homed refuses to create
-    a home from a hash alone) into the deployment's `/etc/credstore`;
-    `systemd-homed-firstboot` creates the account and deletes the credential.
-    The image ships `/etc/machine-id` as an *empty file* on purpose: an
+25. **The first user.** Root is locked, so `inglenook-install` creates the
+    first user at install time: a one-shot-ed25519-signed homed record (only
+    the password hash, plus the registered `.public` key next to it) in
+    `/var/lib/systemd/home` on the encrypted /var volume; the homed daemon
+    accepts it, creates the home at the first login, and re-signs the record
+    with its own key — nothing user-related is left for the first boot, and a
+    FIDO2 key for the account is a manual `homectl update` after login
+    (docs/tokens.md). `systemd-homed-firstboot` is the no-user fallback. The
+    image ships `/etc/machine-id` as an *empty file* on purpose: an
     existing-but-empty file is not a first boot per machine-id(5), so
     `ConditionFirstBoot` is never true and the first-boot wizards and
     preset-all stay off. Details: docs/gotchas.md.

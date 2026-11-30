@@ -227,7 +227,7 @@ from homed records.
 **FIDO2 on homed records**: `homectl update --fido2-device=` (and
 `homectl create --fido2-device=` without `--storage=`) fails with "Object
 field 'perMachine' has wrong type null, expected array" (systemd issue 39599)
-when the record has no `perMachine` array: the installer's credential therefore
+when the record has no `perMachine` array: the installer's record therefore
 carries `perMachine: []`, and a record made without it needs
 `--storage=directory` on the update (which writes the entry).
 `DefaultStorage=` in homed.conf does *not* help.
@@ -282,25 +282,37 @@ does not list it).
 
 ## 25. The first user
 
-Root is locked, so `inglenook-install` writes a `home.create.<name>`
-credential (a homed JSON record with `memberOf: [wheel]`, the password hash
-and the plain password in `secret` — homed refuses to create a home from a
-hash alone) into the deployment's `/etc/credstore` and labels it with
-`setfiles -r <deployment>`. `systemd-homed-firstboot.service` is enabled in
-the Containerfile; its drop-in clears `ConditionFirstBoot=` (the machine ID
-is already initialized by the time the real system boots — item 11 — so it
-is never true; this also keeps `systemd-firstboot.service`, which would
-prompt for a root password, from ever running) and runs `homectl firstboot
---member-of=wheel --mute-console=yes` under an `ExecCondition` that skips
-quietly when a user record already exists (the `*.identity` files — not
-"the directory is empty": homed puts its signing keys, `local.private` and
-`local.public`, into `/var/lib/systemd/home` when it starts); `ExecStartPost`
-deletes `/etc/credstore/home.create.*`.
+Root is locked, so `inglenook-install` creates the first user at install
+time: the helper `inglenook-make-identity` writes the account as a homed
+record, `/var/lib/systemd/home/<name>.identity` on the new system's /var
+volume (always encrypted), with `memberOf: [wheel]` and only the password
+*hash* — the home is created on the user's first login, so no plaintext is
+needed — signed with a one-shot ed25519 key whose public half the helper
+writes as `<name>.public` next to it; the key is shredded and the password
+hashed in memory, so neither persists anywhere. A root-owned `.public`
+without group/other write bits under `/var/lib/systemd/home` is a
+*registered* key for the homed daemon, and a record signed by a registered
+key is accepted (a daemon with no keys of its own rejects both unsigned and
+unknown-key-signed records, so the `.public` is mandatory); after the first
+activation the daemon re-signs the record with its own lazily generated key
+(`local.private`/`local.public`, which it puts into the same directory), so
+the account is self-sustaining from then on. The helper and installer label
+both files with `setfiles`; the first-boot /var relabel and the main-root
+restorecon (item 20) cover them again. `systemd-homed-firstboot.service` is
+enabled in the Containerfile as the no-user fallback: its drop-in clears
+`ConditionFirstBoot=` (the machine ID is already initialized by the time the
+real system boots — item 11 — so it is never true; this also keeps
+`systemd-firstboot.service`, which would prompt for a root password, from
+ever running) and runs `homectl firstboot --member-of=wheel
+--mute-console=yes` under an `ExecCondition` that skips quietly when a user
+record already exists (the `*.identity` files — not "the directory is
+empty": homed puts its signing keys, `local.private` and `local.public`,
+into `/var/lib/systemd/home` when it starts).
 
 `homectl firstboot` prompts (through ask-password) only when no regular
 user exists: on an install without a first user the wizard asks for one at
-the first boot (the account joins `wheel`). `systemd.firstboot=no` (what
-`vm.sh` adds by default) also skips this wizard; tests that need it use
-`VM_FIRSTBOOT=1` (which also allows the disk-encryption first-boot wizard;
-on an installed system that one is a no-op, the installer having written
-the machine id).
+the first boot (the account joins `wheel`; there is no credential to
+consume, it only creates). `systemd.firstboot=no` (what `vm.sh` adds by
+default) also skips this wizard; tests that need it use `VM_FIRSTBOOT=1`
+(which also allows the disk-encryption first-boot wizard; on an installed
+system that one is a no-op, the installer having written the machine id).
