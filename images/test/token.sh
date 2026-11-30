@@ -74,16 +74,18 @@ check "login refused with a wrong PIN" "$(pam login tok2 0000)" refused
 check "login refused without a PIN" "$(pam login tok2)" refused
 check "run0 (polkit-1) login with the right PIN" "$(pam polkit-1 tok2 $PIN)" ok
 
-# --- a record shaped like the installer's credential (no perMachine entry made by homectl) ---
-# `homectl update --fido2-device=` used to fail on it ("Object field 'perMachine' has wrong type
-# null"); the installer writes perMachine: [] (systemd issue 39599 is the same message).
+# --- a record with perMachine: [] (a homectl create never writes that entry itself) ---
+# `homectl update --fido2-device=` fails without it ("Object field 'perMachine' has wrong type
+# null", systemd issue 39599); the installer's record carries perMachine: [] for exactly this
+# reason. (This test record is a daemon-side --identity create with the plaintext in its secret
+# section - the installer's one is externally signed and has no secret.)
 g "cat > /var/tmp/token/cred.json <<J
 {\"userName\":\"cred1\",\"memberOf\":[\"wheel\"],\"shell\":\"/bin/bash\",\"storage\":\"directory\",\"perMachine\":[],\"privileged\":{\"hashedPassword\":[\"\$(openssl passwd -6 Passw0rd-xyz)\"]},\"secret\":{\"password\":[\"Passw0rd-xyz\"]}}
 J
 homectl create --identity=/var/tmp/token/cred.json </dev/null >/dev/null 2>&1
 systemd-run -q --unit=answerer /bin/sh /var/tmp/token/answerer.sh $PIN; rm -f /run/systemd/ask-password/*
 PASSWORD=Passw0rd-xyz timeout 90 homectl update cred1 --fido2-device=auto --fido2-with-client-pin=yes --fido2-with-user-presence=yes </dev/null >/dev/null 2>&1; systemctl stop answerer"
-check "installer-shaped record: a token can be enrolled afterwards" 'homectl inspect cred1 | grep "FIDO2 Token" | tr -s " "' ' FIDO2 Token: 1'
+check "a record with perMachine: []: a token can be enrolled afterwards" 'homectl inspect cred1 | grep "FIDO2 Token" | tr -s " "' ' FIDO2 Token: 1'
 
 # --- a LUKS home (image file) unlocked by the PIN token, with a recovery key ---
 # homectl create needs a password; the LUKS keyslot made from it outlives the record's hash
