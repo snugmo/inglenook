@@ -11,8 +11,8 @@ ARG FEDORA_VERSION=45
 # pinned commit; the tarball is pinned by SHA-256 and Cargo.lock by --locked.
 # Only the binary is copied into the image (below).
 FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS apse-build
-ADD --checksum=sha256:89fc5385e7a1576d3f554ed5419f461ab131fb6de80601c206dfede11bb184cb \
-    https://github.com/snugmo/apse/archive/bd0ad854fe41c944bc642edd0ce845142c15d0bc.tar.gz /tmp/apse.tar.gz
+ADD --checksum=sha256:153e39b66b6bb82a479c20b3b6f17e05b514ad543bd07f88200feb48efa302f0 \
+    https://github.com/snugmo/apse/archive/92bbbf2f725c2e5c3fe0c5d03bb21ccc2293215b.tar.gz /tmp/apse.tar.gz
 RUN dnf -y install cargo gcc && mkdir /src \
  && tar -xzf /tmp/apse.tar.gz -C /src --strip-components=1 \
  && cd /src && cargo build --release --locked
@@ -459,7 +459,8 @@ RUN authselect select $(authselect current --raw) with-systemd-homed with-group-
 # are installed into the policy store (/etc/selinux, so the factory copy below
 # carries them). inglenook.cil is ours; apse.cil is vendored from the apse repo
 # (the same pin the apse-build stage builds from) and defines the apse_t /
-# apse_app_t / apse_shim_t domains plus the apse_exec_t file context for
+# apse_app_t / apse_shim_t domains (plus the apse_state_t / apse_etc_t /
+# apse_xsocket_t file types) plus the apse_exec_t file context for
 # /usr/bin/apse — a deployed system labels the binary with `restorecon` and the
 # exec transition into apse_t fires (the stack runs unconfined until then). It
 # needs flatpak_home_t, so the flatpak-selinux in the desktop install above

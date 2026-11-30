@@ -139,7 +139,8 @@ flow), to be added to `images/build.sh` rather than a second `Containerfile`.
   from) and is installed into the policy store by the same `semodule -n -i`
   as `inglenook.cil`; the factory /etc snapshot carries the store, so on a
   deployed system the policy defines `apse_t` / `apse_app_t` / `apse_shim_t`
-  and the `apse_exec_t` file context for `/usr/bin/apse` — `restorecon
+  (plus the `apse_state_t` / `apse_etc_t` / `apse_xsocket_t` file types) and
+  the `apse_exec_t` file context for `/usr/bin/apse` — `restorecon
   /usr/bin/apse` labels the binary and the exec transition into `apse_t`
   fires (the stack runs unconfined, module inert, until it is). It requires
   the flatpak types (`flatpak_home_t`), so `flatpak-selinux` stays in the

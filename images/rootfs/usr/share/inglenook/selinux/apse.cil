@@ -1,10 +1,11 @@
-; Vendored from github.com/snugmo/apse, commit bd0ad854fe41c944bc642edd0ce845142c15d0bc
+; Vendored from github.com/snugmo/apse, commit 92bbbf2f725c2e5c3fe0c5d03bb21ccc2293215b
 ; (selinux/apse.cil, the same pin the apse-build stage builds from). Installed into
 ; the policy store by the Containerfile's `semodule -n -i` alongside inglenook.cil;
 ; the factory /etc snapshot carries the store to deployed systems. Defines the
-; apse_t / apse_app_t / apse_shim_t domains and the apse_exec_t file context for
-; /usr/bin/apse (and /usr/local/bin/apse); see the upstream selinux/README.md for
-; the domain model and MCS semantics. The rest of the file is upstream, verbatim.
+; apse_t / apse_app_t / apse_shim_t / apse_state_t / apse_etc_t / apse_xsocket_t types
+; and the apse_exec_t file context for /usr/bin/apse (and /usr/local/bin/apse); see the
+; upstream selinux/README.md for the domain model and MCS semantics. The rest of the
+; file is upstream, verbatim.
 (type apse_exec_t)
 (roletype object_r apse_exec_t)
 (type apse_t)
@@ -25,7 +26,99 @@
 ; pre-registered in the sidtab — the sidtab expands on demand).
 (type apse_shim_t)
 (roletype object_r apse_shim_t)
+; decision #43 (refined): the per-app state tree
+; (`$XDG_STATE_HOME/apse/` — on Fedora `~/.local/state/apse/`) gets
+; a dedicated type instead of riding `gconf_home_t`. That label
+; only reached the tree by accident: the gnome module's filecon
+; `HOME_DIR/\.local(/.*)?` is broad enough to label *all* of
+; `~/.local` (everything but `.local/share`) with it. A module
+; type joins no base attribute by default (LESSONS #53) — in
+; particular it is *not* a member of `user_home_type`, so no
+; base-policy or other-module grant ever reaches the tree: only
+; this module's explicit grants apply (the apse domains, plus the
+; user's unconfined lifecycle). Labeling (verified against the
+; 7.2 source, `security/selinux/hooks.c` + `ss/services.c`): a
+; created inode takes the filetrans result for (creator, parent,
+; class) — `filecon` does not label created inodes on this
+; kernel (`selinux_determine_inode_label` consults only an
+; mntpoint default, a process `create_sid`, or filetrans) — so
+; the named filetrans below makes the `apse` root
+; `apse_state_t` and everything beneath it inherits the label
+; (the no-rule default of `security_compute_sid` is the parent's
+; own type: one rule labels the whole tree, any depth, any fs).
+; The range takes the parent's low level (MLS target-low: `s0`,
+; dominated by every `s0:cN`). S's runtime `setxattr` walk
+; (`prepare_app_state` — the same mechanism as `apse_shim_t`)
+; performs the one-time migration of a pre-module (gconf-labelled)
+; tree and self-heals any straggler: on this kernel the relabel
+; path checks ownership, `relabelfrom` (subject → the inode's old
+; label), `relabelto` (subject → this one), the class
+; `validatetrans` constraint, and `associate` (this SID → the
+; mount's SID), and the pre-check label read (`getxattr
+; "security.selinux"`) carries no MAC check
+; (`selinux_inode_getsecurity` only converts the inode's SID). The
+; filecon at the bottom of the file (decision #46) is the other
+; half of the labeling story: `matchpathcon`/`restorecon` compute
+; the *expected* label of an existing path from the filecon table
+; alone — the filetrans is invisible to them — and without it the
+; gnome module's broader `HOME_DIR/\.local(/.*)?` is the best
+; match for the whole tree.
+(type apse_state_t)
+(roletype object_r apse_state_t)
+; task 8.10: the per-instance /etc files (`hosts`, `hostname`).
+; Generated into the scratch by A and bound over the self-bind
+; /etc, so the instance's own UTS name resolves on loopback: the
+; host's /etc/hosts is `net_conf_t` and knows nothing about
+; `apse-<app>-<inst>` (see the named filetrans below). Data, not
+; exec: no attribute joins — a module type joins none by default
+; (LESSONS #53), which is exactly what keeps every grant below
+; explicit.
+(type apse_etc_t)
+(roletype object_r apse_etc_t)
+; decision #47: the X socket's home. The `xwayland` satellite
+; places the X socket and the MIT auth file in a dedicated `x/`
+; subdir of the per-instance runtime dir, and this module gives
+; that subdir a dedicated type so the satellite's `xserver_t`
+; needs no allow rule between two base types (pre-change:
+; `xserver_t → user_tmp_t` for the auth file and the socket).
+; Labeling is the same mechanics as `apse_state_t` (the comment
+; above): the named filetrans below (a dir named `x` that
+; `apse_t` creates under the `user_tmp_t` instance dir) makes
+; the subdir born `apse_xsocket_t`, and everything beneath it
+; inherits the label (the no-rule default is the parent's own
+; type). The *socket file* is the one exception: on bind(2),
+; the kernel's `selinux_sock_graft` (PF_UNIX) copies the socket
+; object's SID — the creator's, `apse_t` — onto the bound
+; inode, and the socket object keeps that SID for its life, so
+; the socket-file and every socket-class check on it land on
+; `apse_t`, not here (LESSONS #86). The auth file stays here
+; (Xwayland creates it under this dir) and takes this dir's
+; label — the auth file has *no* filetrans of its own, so its
+; type falls back to the parent's and its level to the
+; parent's low (`mls_compute_sid`'s `default_range … target
+; low` copy; both a no-op into a single-level parent's own
+; level). The satellite relabels the dir from the parent's
+; low (`s0`) to the instance's MCS category right after
+; creation (decision #48, the `relabelto`/`relabelfrom`
+; grants below), so the auth file is born at that category:
+; a `cN` file readable by the same `cN` (the stock
+; `mlsconstrain file { read … } ( h1 dom h2 )` binds the
+; `mcs_constrained` apse types; a different instance's `cM`
+; is incomparable and denied) while `s0` and full-range
+; subjects still read it. The filecon at the bottom of the
+; file pins only the *type* — `matchpathcon`/`restorecon`
+; cannot express a per-instance level — so a `restorecon -R`
+; degrades the level back to `s0` (fail-open to the
+; historical baseline) and the satellite self-heals it on
+; the next start.
+(type apse_xsocket_t)
+(roletype object_r apse_xsocket_t)
 (typeattributeset cil_gen_require file_type)
+(typeattributeset cil_gen_require exec_type)
+(typeattributeset cil_gen_require entry_type)
+(typeattributeset cil_gen_require application_exec_type)
+(typeattributeset cil_gen_require non_auth_file_type)
+(typeattributeset cil_gen_require non_security_file_type)
 (typeattributeset cil_gen_require mcs_constrained_type)
 (typeattributeset cil_gen_require unconfined_t)
 (typeattributeset cil_gen_require bin_t)
@@ -36,12 +129,14 @@
 (typeattributeset cil_gen_require data_home_t)
 (typeattributeset cil_gen_require cache_home_t)
 (typeattributeset cil_gen_require gconf_home_t)
+(typeattributeset cil_gen_require man_t)
 (typeattributeset cil_gen_require lib_t)
 (typeattributeset cil_gen_require ld_so_t)
 (typeattributeset cil_gen_require ld_so_cache_t)
 (typeattributeset cil_gen_require locale_t)
 (typeattributeset cil_gen_require usr_t)
 (typeattributeset cil_gen_require root_t)
+(typeattributeset cil_gen_require mnt_t)
 (typeattributeset cil_gen_require home_root_t)
 (typeattributeset cil_gen_require var_t)
 (typeattributeset cil_gen_require var_run_t)
@@ -68,6 +163,8 @@
 (typeattributeset cil_gen_require xserver_t)
 (typeattributeset cil_gen_require passwd_file_t)
 (typeattributeset cil_gen_require xserver_exec_t)
+(typeattributeset cil_gen_require mozilla_exec_t)
+(typeattributeset cil_gen_require hostname_exec_t)
 (typeattributeset cil_gen_require init_t)
 (typeattributeset cil_gen_require selinux_config_t)
 (typeattributeset cil_gen_require security_t)
@@ -79,10 +176,58 @@
 (typeattributeset cil_gen_require fonts_cache_t)
 (typeattributeset cil_gen_require user_fonts_cache_t)
 (typeattributeset cil_gen_require fs_t)
+(typeattributeset cil_gen_require filesystem_type)
+(typeattributeset cil_gen_require base_file_type)
+(typeattributeset cil_gen_require base_ro_file_type)
+(typeattributeset cil_gen_require proc_type)
+(typeattributeset cil_gen_require sysctl_type)
 (typeattributeset cil_gen_require sysctl_t)
+(typeattributeset cil_gen_require sysctl_fs_t)
+(typeattributeset cil_gen_require sysctl_kernel_t)
 (typeattributeset cil_gen_require sysctl_vm_t)
 (typeattributeset cil_gen_require sysctl_vm_overcommit_t)
+(typeattributeset cil_gen_require sysctl_crypto_t)
+(typeattributeset cil_gen_require proc_net_t)
+(typeattributeset cil_gen_require sysctl_irq_t)
+(typeattributeset cil_gen_require proc_psi_t)
+(typeattributeset cil_gen_require proc_kmsg_t)
+(typeattributeset cil_gen_require mtrr_device_t)
+(typeattributeset cil_gen_require proc_kcore_t)
+(typeattributeset cil_gen_require proc_mdstat_t)
+(typeattributeset cil_gen_require system_map_t)
+(typeattributeset cil_gen_require cert_type)
+; task 8.10: the host /etc files the generated ones are bound over
+(typeattributeset cil_gen_require net_conf_t)
+(typeattributeset cil_gen_require hostname_etc_t)
 (typeattributeset mcs_constrained_type (apse_t apse_app_t apse_shim_t))
+; `apse_exec_t` is a standard application executable: it carries the
+; same attribute set the base policy gives `ssh_exec_t` /
+; `useradd_exec_t` / `sudo_exec_t` (`seinfo -t <type> -x`). That set
+; is what a module type must opt into, because module types join no
+; attribute by default (LESSONS #53). What the set does and does not
+; do:
+;   - `file_type`: `unconfined_t` (via `files_unconfined_type`) gets
+;     the full file lifecycle on the binary — including the `unlink`
+;     a bare module type misses. In the base policy the only
+;     user-space writer of `file_type` is `unconfined` itself
+;     (`kernel_t` is the kernel; `init_t`/`secadm_t`/`setfiles_t`
+;     are relabel-only), and no write grant on any of these
+;     attributes reaches `apse_t`/`apse_app_t` — so membership does
+;     not open a write hole in the privileged binary.
+;   - `exec_type`/`entry_type`/`application_exec_type`: mark the type
+;     as an executable to the policy family (universal read, the
+;     `exec_type:file execute` grants) — parity with every other
+;     app binary.
+;   - `non_auth_file_type`/`non_security_file_type`: the remaining
+;     members of the standard set; their write grants (tmpfiles,
+;     boolean-gated file sharing) apply identically to
+;     `ssh_exec_t` and friends, so this is parity, not a delta.
+(typeattributeset file_type (apse_exec_t))
+(typeattributeset exec_type (apse_exec_t))
+(typeattributeset entry_type (apse_exec_t))
+(typeattributeset application_exec_type (apse_exec_t))
+(typeattributeset non_auth_file_type (apse_exec_t))
+(typeattributeset non_security_file_type (apse_exec_t))
 ; this kernel's process class splits `signal` into signull (kill 0),
 ; sigkill and signal. The base policy's mlsconstrain list constrains
 ; ptrace/signal/sigkill/sigstop — but NOT signull. A module CIL cannot
@@ -93,10 +238,16 @@
 ; subject may kill -0 any apse process, including another
 ; instance's. That is a documented limitation of the module-based
 ; approach, not a bug — see LESSONS #33.
-(allow unconfined_t apse_exec_t (file (entrypoint execute getattr map open read)))
-; installing / updating the binary (sudo from the user shell; cp
-; probes the target with an ioctl, the update writes it)
-(allow unconfined_t apse_exec_t (file (write setattr relabelfrom relabelto ioctl)))
+; the full file lifecycle on the binary (install/update/delete from
+; the user shell — cp's `ioctl` probe, the update's write, `rm`'s
+; unlink) now comes from `file_type` membership: the same
+; `files_unconfined_type` catch-all by which unconfined deletes
+; `ssh_exec_t`. The one permission attribute membership does not
+; cover is `entrypoint`, granted explicitly the way the base policy
+; does for standard binaries (per-type, from the defining module —
+; see the role grants on `sudo_exec_t`): it is required for the
+; `unconfined_t -> apse_t` transition below.
+(allow unconfined_t apse_exec_t (file (entrypoint)))
 ; the user can signal apse processes (stop / cleanup of runs;
 ; kill -9 needs the explicit sigkill, strace probes with signull)
 (allow unconfined_t apse_t (process (getattr noatsecure rlimitinh siginh transition signal sigkill signull)))
@@ -135,6 +286,18 @@
 ; types hold those, so a stray unconfined process can at most see
 ; and delete the file, never load it.
 (allow unconfined_t apse_shim_t (file (getattr unlink)))
+; task 8.10: manual cleanup of a stale scratch (a run killed
+; hard enough to skip its own teardown leaves the generated /etc
+; files until the next run or a user `rm -rf`)
+(allow unconfined_t apse_etc_t (file (getattr unlink)))
+; decision #47: the user's cleanup of a stale `x/` (the same
+; shape as the `apse_shim_t` rule above — see it for why
+; deliberately no `read`/`execute`): the auth file is unlinked,
+; the socket is `apse_t`-labeled (the kernel's graft) and is
+; swept by the run teardown, not the user.
+(allow unconfined_t apse_xsocket_t (dir (getattr open read search rmdir)))
+(allow unconfined_t apse_xsocket_t (file (getattr unlink)))
+(allow unconfined_t apse_xsocket_t (sock_file (unlink)))
 ; the user can signal the sandboxed app's host-visible process
 ; (signull: the kill -0 liveness probe, strace-style tools)
 (allow unconfined_t apse_app_t (process (getattr noatsecure rlimitinh siginh signal sigkill signull ptrace)))
@@ -148,6 +311,24 @@
 (allow unconfined_t apse_app_t (dir (getattr open read search)))
 (allow unconfined_t apse_app_t (file (getattr open read)))
 (allow unconfined_t apse_app_t (lnk_file (getattr read)))
+; the per-app state tree: the user's unconfined session gets the
+; same effective lifecycle on it that the base policy gives on the
+; home types — where it comes from *there* (the `userdomain`-family
+; dir grant plus the `file_type` attribute grant) and does not
+; reach this type (a module type joins no attribute, LESSONS #53),
+; so it is mirrored here explicitly. The tree is the user's own
+; 0700 data: DAC bounds every grant below to the owner's session,
+; so this is parity with the real home, not a new trust edge.
+; Included beyond inspection: the test-suite apse (unrelabeled, so
+; `unconfined_t`) runs the same pipeline as the confined one — the
+; `prepare_app_state` 0700 chmods (`setattr`) and A's private-home
+; binds (`mounton` — after the home bind has replaced `/home/user`
+; with the tree's `home` subdir, every XDG bind target is a tree
+; dir, as for `apse_t` above) — and the app the tests run inside
+; the sandbox writes, renames and execs in it like any home
+(allow unconfined_t apse_state_t (dir (add_name create getattr ioctl lock mounton open read remove_name rmdir search setattr unlink watch write)))
+(allow unconfined_t apse_state_t (file (append create execute execute_no_trans getattr ioctl lock map open read rename setattr unlink write)))
+(allow unconfined_t apse_state_t (lnk_file (create getattr read unlink)))
 ; connectto: a user client pointing at the instance's public D-Bus
 ; socket (the dbus-proxy sidecar's) or at any socket the app created
 ; — the socket object carries the *creator's* SID (the app's), so
@@ -168,10 +349,71 @@
 (allow apse_t apse_app_t (process (transition dyntransition noatsecure)))
 (typetransition apse_t bin_t process apse_app_t)
 (typetransition apse_t shell_exec_t process apse_app_t)
-(typetransition apse_t user_home_t process apse_app_t)
+; decision #43 (refined): the private home's files are
+; `apse_state_t` — the dedicated type for the per-app state tree
+; (see the type's comment); the same fallback transition covers
+; an exec out of them
+(typetransition apse_t apse_state_t process apse_app_t)
+; task 8.8: dedicated-type *apps* (a binary with a per-purpose
+; label, e.g. Firefox's `mozilla_exec_t`) land in `apse_app_t`
+; like the generic ones; without a matching transition the exec'd
+; process would keep `apse_t` (the no-rule default), i.e. the
+; supervisor's own grants. There is deliberately no *generic*
+; (attribute-object) transition: the transition table is
+; single-valued on (subject, objtype, class), and
+; `xserver_exec_t` is an `application_exec_type` member that must
+; keep its own `xserver_t` target (the Xwayland satellite) — the
+; two would collide. One line per dedicated-type app that is
+; actually run (`hostname_exec_t` is the standing
+; dedicated-type-app probe).
+(typetransition apse_t mozilla_exec_t process apse_app_t)
+(typetransition apse_t hostname_exec_t process apse_app_t)
+; the state tree's root is created by S under `~/.local/state`
+; (`gconf_home_t`). This named filetrans is *the* creation-time
+; mechanism (on this kernel `filecon` does not label created
+; inodes — see the `apse_state_t` comment): a dir named `apse`
+; that `apse_t` creates under a `gconf_home_t` parent is born
+; `apse_state_t`, and everything below it inherits the label
+; (the no-rule default is the parent's own type — children need
+; no rule). This module-store CIL dialect spells a filename
+; transition as the five-field `typetransition`
+; (`(typetransition src tgt class "name" child)` — verified
+; against libsepol 3.11's CIL reader, which has no `filetrans`
+; keyword); the four-field form is the process transition
+(typetransition apse_t gconf_home_t dir "apse" apse_state_t)
+; task 8.10: the per-instance /etc files. A generates
+; `hosts`/`hostname` in the per-instance runtime dir (a
+; `user_tmp_t` tree under $XDG_RUNTIME_DIR/apse) and step 7.5
+; binds them over the self-bind /etc. Same five-field named
+; filetrans as the `apse` dir above: the inodes are born
+; `apse_etc_t`, so the 0644 chmod by A, the read by the app,
+; and the unlink at teardown all check against this type,
+; never `user_tmp_t`
+(typetransition apse_t user_tmp_t file "hosts" apse_etc_t)
+(typetransition apse_t user_tmp_t file "hostname" apse_etc_t)
+; decision #47: the X socket's home (the `xwayland` satellite
+; creates the `x/` subdir in the instance dir; see the
+; `apse_xsocket_t` type comment). Same five-field named
+; filetrans as the `apse` dir above: the subdir is born
+; `apse_xsocket_t` at the parent's low level (`s0`); the
+; satellite then relabels it to the instance's MCS category
+; (decision #48 — a setxattr the module's
+; `relabelto`/`relabelfrom` grants cover; a *level* is not
+; recoverable by remove+recreate, the fresh dir is born `s0`
+; again). Its children (the MIT auth file Xwayland creates
+; during startup) take the dir's type and level (the type-
+; fallback and target-low paths — see the type comment). A
+; *stale* `x/` dir a pre-filetrans satellite left behind (the
+; mixed-version upgrade window: new binary, old module) is
+; still removed and recreated — that heals the *type* (a
+; remove+recreate needs only the grants `apse_t` already has
+; on `user_tmp_t`; LESSONS #86), while under the old module
+; the follow-on level relabel is denied and the satellite
+; warns and continues at `s0`.
+(typetransition apse_t user_tmp_t dir "x" apse_xsocket_t)
 (allow apse_app_t bin_t (process (noatsecure rlimitinh siginh)))
 (allow apse_app_t shell_exec_t (process (noatsecure rlimitinh siginh)))
-(allow apse_app_t user_home_t (process (noatsecure rlimitinh siginh)))
+(allow apse_app_t apse_state_t (process (noatsecure rlimitinh siginh)))
 (allow apse_app_t lib_t (process (noatsecure rlimitinh siginh)))
 (allow apse_app_t usr_t (process (noatsecure rlimitinh siginh)))
 ; the exec-time SID change into `xserver_t` (the satellite's
@@ -181,8 +423,20 @@
 ; is denied even though the typetransition itself passes.
 (allow apse_t xserver_t (process (transition dyntransition noatsecure rlimitinh siginh signal sigkill)))
 (typetransition apse_t xserver_exec_t process xserver_t)
-(allow apse_t xserver_exec_t (file (entrypoint execute getattr map open read)))
-(allow apse_t apse_exec_t (file (entrypoint execute execute_no_trans getattr map open read)))
+; task 8.8: the app-level exec world as the *attribute*
+; `application_exec_type` — the dedicated per-purpose binary
+; types (`mozilla_exec_t`, `xserver_exec_t`, `ifconfig_exec_t`,
+; …): 311 compiled members here, a strict subset of `exec_type`
+; (1048) that excludes init scripts and server daemons *and* the
+; generic catch-alls (`bin_t`/`shell_exec_t`/`usr_t` are *not*
+; members — their enumerated rules stay below and are not
+; absorbed). Absorbs the former `xserver_exec_t` and `apse_exec_t`
+; file rules (both members); the `xserver_t` transition above and
+; the `bin_t`/`shell_exec_t` file rules stay. The same
+; setuid-stripping invariant as the child-level grant below: no
+; `noatsecure`, so a setuid binary exec'd as the app runs
+; setuid-stripped.
+(allow apse_t application_exec_type (file (entrypoint execute execute_no_trans getattr map open read)))
 (allow apse_t apse_t (process (dyntransition fork getattr getsched getsession getrlimit noatsecure ptrace rlimitinh setcurrent setexec setfscreate setkeycreate setpgid setsockcreate transition sigchld siginh signal sigkill signull sigstop)))
 (allow apse_t apse_t (dir (search)))
 (allow apse_t apse_t (file (append create getattr map open read unlink write)))
@@ -191,6 +445,10 @@
 ; must be allowed to `listen` on its own sockets
 (allow apse_t apse_t (unix_stream_socket (accept bind connect connectto create getattr read write getopt setopt listen)))
 (allow apse_t apse_t (udp_socket (create getattr ioctl read write getopt setopt)))
+; sd-notify (systemd's service-readiness protocol) uses an
+; AF_UNIX SOCK_DGRAM socket per notification: the supervisor
+; creates one, connects it to $NOTIFY_SOCKET, and sends.
+(allow apse_t apse_t (unix_dgram_socket (bind connect create getattr read sendto write getopt setopt)))
 (allow apse_t apse_t (fifo_file (read write)))
 (allow apse_t apse_t (lnk_file (read)))
 (allow apse_t apse_t (fd (use)))
@@ -205,6 +463,23 @@
 (allow apse_t file_type (dir (mounton)))
 (allow apse_t tmp_t (dir (create getattr open search read write add_name remove_name rmdir mounton setattr)))
 (allow apse_t tmp_t (file (append create getattr map open read write unlink mounton)))
+; task 8.10: A generates the per-instance /etc files (the
+; `create` of the O_CREAT open and the `write` of the O_WRONLY|
+; O_TRUNC one — truncation is checked as `write`, the kernel
+; has no `truncate` permission — plus the `setattr` of the 0644
+; chmod) and tears the scratch down at the end (`unlink`)
+(allow apse_t apse_etc_t (file (append create getattr open read setattr write unlink)))
+; and the creation's `filesystem:associate` check: `may_create`
+; (hooks.c, `selinux_inode_create`) determines the new label with
+; the `typetransition` above and then checks that *that* SID
+; (`apse_etc_t`) can be associated with the containing
+; superblock's SID (tmpfs_t for the $XDG_RUNTIME_DIR /run
+; tmpfs; fs_t is kept for the off-default case where the
+; runtime dir sits on a non-tmpfs filesystem). Without it the
+; O_CREAT open fails EACCES even though every file-permission
+; check passes
+(allow apse_etc_t fs_t (filesystem (associate)))
+(allow apse_etc_t tmpfs_t (filesystem (associate)))
 ; `--listen /tmp/foo.sock`: a plain tmp socket. `setattr` is the
 ; chmod(0600) the SIGHUP in-place re-exec does when it re-binds a
 ; pre-existing socket (the re-exec re-runs `bind_listener`, which
@@ -213,6 +488,28 @@
 (allow apse_t tmp_t (sock_file (create getattr open read write unlink setattr)))
 (allow apse_t cgroup_t (dir (create getattr open search read write add_name remove_name rmdir)))
 (allow apse_t cgroup_t (file (getattr open read write)))
+; task 8.6 (`--no-selinux`): the one-time self re-exec to the
+; binary's stock type. The `/proc/self/attr/exec` write itself needs
+; only the self `process:setexec` (the self-grant above) — an
+; *explicit* exec context skips the typetransition table at exec
+; time (`selinux_bprm_creds_for_exec` takes the pending `exec_sid`
+; as the new SID directly, no `type_transition` rule is consulted).
+; The exec-time checks for the SID change (7.2, verified in the
+; audit trail of the first `--no-selinux` run, 2026-11-18):
+; `process:transition` (old→new, this rule) and `file:entrypoint`
+; (new → file, already the stock `unconfined_t → apse_exec_t` grant
+; above) — plus `noatsecure` (a denial flips the exec into secure
+; mode), `rlimitinh` and `siginh` (keep the supervisor's rlimit and
+; signal state across the exec). Those three are exactly what the
+; MCS self-narrowing re-exec gets from the `apse_t` self-grant, for
+; the same reason: the target is the same non-setuid binary and the
+; same uid — no privilege change, so the transition is deliberately
+; *not* treated as secure. After the exec the process is
+; `unconfined_t` (the loop guard in `mcs::self_reexec_to_stock` is
+; the type check itself, so the second pass is a no-op) and
+; `preserve_range` skips the pending explicit context, so the stock
+; one survives the re-exec.
+(allow apse_t unconfined_t (process (noatsecure rlimitinh siginh transition)))
 (allow apse_t unconfined_t (system (start)))
 (allow apse_t unconfined_t (fd (use)))
 ; host-side apse stdout/stderr go through shell-created pipes
@@ -225,6 +522,10 @@
 ; classes are not in this kernel's base mlsconstrain list, so the
 ; category-narrowed subject (s0:cN) passes the level check here
 (allow apse_t unconfined_t (unix_stream_socket (connectto read write)))
+; sd-notify sends to the $NOTIFY_SOCKET datagram created by the
+; launcher (unconfined_t): the sendto is cross-type (the target
+; socket's context is the creator's, not apse_t's own)
+(allow apse_t unconfined_t (unix_dgram_socket (connect sendto)))
 (allow apse_t unconfined_t (dbus (send_msg)))
 ; S supervises the app: the courtesy TERM, the kill -0 liveness
 ; probe (terminate_app) and the SIGKILL escalation
@@ -272,6 +573,16 @@
 ; writes are possible anyway.
 (allow apse_t sysfs_t (dir (getattr search)))
 (allow apse_t etc_t (dir (getattr search)))
+; task 8.10: step 7.5 binds the generated files over the host's
+; /etc/hosts (`net_conf_t`) and /etc/hostname (`hostname_etc_t`):
+; the bind's only MAC check is FILE__MOUNTON on the target
+; inode (`selinux_mount` — the source's label is not part of it);
+; the step's existence guard additionally stats the target, which
+; is FILE__GETATTR on the host file's label (without it the
+; unconfined-mode `Path::exists()` passes and the confined one
+; gets EACCES, so the guard must see the file under both modes)
+(allow apse_t net_conf_t (file (getattr mounton)))
+(allow apse_t hostname_etc_t (file (getattr mounton)))
 (allow apse_t usr_t (dir (getattr open read search)))
 (allow apse_t bin_t (dir (getattr search)))
 ; `execute_no_trans`: the on-demand shim compile (decision #42) pins
@@ -323,6 +634,66 @@
 (allow apse_t data_home_t (dir (getattr)))
 (allow apse_t cache_home_t (dir (getattr)))
 (allow apse_t gconf_home_t (dir (getattr search)))
+; decision #43: the per-app private state tree
+; (`$XDG_STATE_HOME/apse/<app>/` — on Fedora `~/.local/state`,
+; `gconf_home_t`) is created by S before the first fork: a `mkdir`
+; at each level (`add_name` + `write` on the parent, `create` +
+; `getattr` on the new inode) and the 0700 `chmod` (`setattr`).
+; The tree is bound into the scratch and over the app's home/XDG
+; locations as *bind sources* — the same checks as the
+; per-instance runtime-dir carry (decision #28), which passes on
+; the `getattr`/`search` above.
+(allow apse_t gconf_home_t (dir (add_name create getattr open read search write setattr)))
+; decision #43 (refined): the per-app state tree is the dedicated
+; `apse_state_t`, not `gconf_home_t` (that grant above now serves
+; the *parent* dir `~/.local/state` only: the `mkdir` of the
+; `apse` root into it, the traversal, the 0700 chmod). S creates
+; the tree (`add_name`/`write` on the parent, `create` on the new
+; inode, the 0700 `setattr`) and then relabels it — the whole
+; `~/.local/state/apse` subtree, every app's tree in one pass —
+; with the setxattr walk: the 7.2 relabel path checks ownership,
+; `relabelfrom` (subject → the inode's old label), `relabelto`
+; (subject → this one), the class `validatetrans` constraint,
+; and `filesystem:associate` (this SID → the mount's SID), the
+; same as the `apse_shim_t` relabel above; the pre-check label
+; read (`getxattr "security.selinux"`) carries no MAC check on
+; this kernel, so `getattr`/`read` here serve the walk's own
+; enumeration (getdents) and stat of the dirs it descends. The
+; old label of a straggler is `gconf_home_t` (a pre-module tree)
+; or the home family (a custom `XDG_STATE_HOME` parent); the
+; `associate` grants' *subject* is the new label's SID, as for
+; `apse_exec_t`/`apse_shim_t`: `fs_t` is the seclabel home fs,
+; the `tmpfs_t`/`unlabeled_t` pair the shim's (a custom XDG on a
+; tmpfs).
+; `mounton`: A's private-home binds (step 7) land on the tree's
+; own dirs — once the home bind has replaced `/home/user` with the
+; tree's `home` subdir, every later XDG bind target
+; (`.config`, `.cache`, …) resolves to a `home/…` subdir of the
+; tree. The explicit grant, not the `file_type` attribute one
+; above: a module type joins no base attribute (LESSONS #53), so
+; `apse_t file_type (dir (mounton))` never reaches this type
+(allow apse_t apse_state_t (dir (create getattr open read search write add_name remove_name rmdir setattr mounton relabelfrom relabelto)))
+(allow apse_t apse_state_t (file (create getattr open read write unlink relabelfrom relabelto)))
+(allow apse_t apse_state_t (lnk_file (getattr read relabelfrom relabelto)))
+(allow apse_t apse_state_t (sock_file (create getattr open read write unlink setattr)))
+(allow apse_t apse_state_t (unix_stream_socket (accept bind connect connectto create getattr read write getopt setopt listen)))
+(allow apse_state_t fs_t (filesystem (associate)))
+(allow apse_state_t tmpfs_t (filesystem (associate)))
+(allow apse_state_t unlabeled_t (filesystem (associate)))
+; the walk's `relabelfrom` on the old labels of the stragglers it
+; relabels (a pre-module tree is `gconf_home_t`; a custom
+; `XDG_STATE_HOME` parent carries the home-family label of the
+; dir that holds it):
+(allow apse_t gconf_home_t (dir (relabelfrom)))
+(allow apse_t gconf_home_t (file (getattr relabelfrom)))
+(allow apse_t user_home_t (dir (read relabelfrom)))
+(allow apse_t user_home_t (file (getattr relabelfrom)))
+(allow apse_t data_home_t (dir (read relabelfrom)))
+(allow apse_t data_home_t (file (getattr relabelfrom)))
+(allow apse_t cache_home_t (dir (read relabelfrom)))
+(allow apse_t cache_home_t (file (getattr relabelfrom)))
+(allow apse_t config_home_t (dir (relabelfrom)))
+(allow apse_t config_home_t (file (relabelfrom)))
 ; setattr: chmod of created dirs (mode 0700) and of the sockets
 ; (bind_listener sets 0600)
 (allow apse_t user_tmp_t (dir (create getattr open search read write add_name remove_name rmdir setattr)))
@@ -353,6 +724,47 @@
 (allow apse_t apse_shim_t (file (getattr relabelto unlink)))
 (allow apse_shim_t tmpfs_t (filesystem (associate)))
 (allow apse_shim_t unlabeled_t (filesystem (associate)))
+; decision #47: the `x/` subdir (see the `apse_xsocket_t` type
+; comment). The satellite creates it (the named filetrans above
+; labels the fresh inode), chmods it, creates the X socket in
+; it (the socket file ends up `apse_t` via the kernel's graft
+; on bind — the socket object's SID — so the socket's own
+; permissions are the `apse_t` self-grants, not these), and
+; removes it in the mixed-version upgrade window. `create`
+; covers the `dir:create` check that fires when the `x/` dir
+; itself is created (the new inode's label is this type —
+; first creation, or the remove+recreate path); `write`
+; covers the VFS-level `inode_permission(dir, MAY_WRITE)`
+; that `bind()` runs on the parent before creating the
+; socket file (`unix_bind_bsd` → `filename_create` on a
+; 7.3 kernel); `add_name` covers the socket-file dentry.
+; Binding the X socket also runs `may_create` on the new
+; socket file: its label is *this* type (type fallback to
+; the parent — the `xwayland.sock → apse_t` filetrans above
+; matches a `user_tmp_t` parent, not this one), so the
+; `sock_file:create` grant below (and the `associate` from
+; this type to the containing superblock, next) must exist;
+; the kernel's graft on bind then relabels the file to the
+; socket object's SID (`apse_t` — so the socket's own
+; permissions are the `apse_t` self-grants, not these).
+; `remove_name` covers the stale-socket unlink; `rmdir` the
+; remove+recreate and teardown. The
+; `associate` is checked on the *new label's* SID against the
+; containing superblock (`may_create`, `selinux_inode_create`):
+; the `/run/user/<uid>` tmpfs carries `tmpfs_t` (`unlabeled_t`
+; for a seclabel-only one) — the same pair as `apse_shim_t`.
+; `relabelto`/`relabelfrom` cover the decision-#48 level
+; relabel (setxattr `s0` → the instance's `cN`): a
+; *level-only* change, so both implicit checks land on this
+; type (the old and the new label share it); the stock
+; mlsconstrain passes for the narrowed satellite (`cN`
+; dominates `s0` on the `relabelfrom` leg and itself on the
+; `relabelto` leg, both single-level).
+(allow apse_t apse_xsocket_t (dir (add_name create getattr open read search setattr write remove_name rmdir relabelto relabelfrom)))
+(allow apse_t apse_xsocket_t (file (getattr open read setattr unlink)))
+(allow apse_t apse_xsocket_t (sock_file (create getattr open read setattr unlink)))
+(allow apse_xsocket_t tmpfs_t (filesystem (associate)))
+(allow apse_xsocket_t unlabeled_t (filesystem (associate)))
 (allow apse_t user_tmp_t (unix_stream_socket (accept bind connectto create getattr read write getopt setopt)))
 (allow apse_t session_dbusd_tmp_t (sock_file (getattr open read write)))
 (allow apse_t unconfined_dbusd_t (unix_stream_socket (accept connectto getattr read write getopt setopt)))
@@ -368,15 +780,180 @@
 (allow apse_t user_devpts_t (chr_file (ioctl read write)))
 (allow apse_t dri_device_t (chr_file (open read write getattr)))
 (allow apse_t device_t (dir (getattr open search read)))
-(allow apse_app_t apse_app_t (process (fork getattr signal sigkill signull sigstop getsched getsession getrlimit setpgid setcurrent setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
-(allow apse_app_t apse_app_t (dir (create getattr open search read write add_name remove_name rmdir)))
-(allow apse_app_t apse_app_t (file (append create entrypoint execute execute_no_trans getattr map open read write unlink)))
-; the app's *own* pipes (a shell pipeline `a | b`): sh `fstat`s the
-; pipe ends (getattr), the writer writes, the reader reads — all
-; against the fifo the creating process labeled apse_app_t
-; (the creator's type). Without this every intra-app pipeline is
-; EACCES; mirror of the apse_t self-fifo rule above.
-(allow apse_app_t apse_app_t (fifo_file (read write getattr)))
+(allow apse_app_t apse_app_t (process (fork getcap getattr signal sigkill signull sigstop getsched getsession getrlimit setpgid setcurrent setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
+; task 8.7: in-sandbox debugging, the confined-mode half of the
+; two-layer gate. The per-sandbox half is seccomp (B installs a
+; second, stacked filter that rejects `ptrace` for every non-debug
+; run — invisible to SELinux, per-run by construction); this
+; boolean is the global master switch a root sets once for the
+; box (`setsebool -P apse_app_ptrace on`), read unprivileged by
+; `apse run --debug` before it builds anything. AND semantics: a
+; run can ptrace only when *its* `--debug` removed the seccomp
+; gate AND the boolean grants the permission here. Self-grant
+; only: the debugger (strace/gdb) execs into `apse_app_t` like its
+; target, so one subject type covers both ends — and the base
+; `mlsconstrain` then limits the attach to the run's *own* MCS
+; category (another instance's `cN` is incomparable, denied
+; regardless of the boolean).
+; NOTE (LESSONS #79): this libsepol (3.11) CIL reader does not
+; take the TE boolean syntax. `gen_bool`/`if` are "Unknown
+; keyword"; the CIL forms are `(boolean NAME true|false)` and
+; `(booleanif NAME ( true <statements…> ))` — the condition is
+; the bare boolean *name* (wrapping it in `(boolean …)` makes
+; the reader resolve a boolean literally named `boolean` and
+; fail at the resolve pass), and the body's first child must be
+; the bare `true`/`false` keyword (a `(true …)` group fails
+; `cil_verify_conditional_blocks`, which compares the block's
+; first *child* against the keyword).
+(boolean apse_app_ptrace false)
+(booleanif apse_app_ptrace (
+  true
+  (allow apse_app_t apse_app_t (process (ptrace)))
+))
+; The supervisor-side read: `apse run --debug` (still `apse_t`, on the
+; host) reads the boolean via /sys/fs/selinux/booleans/apse_app_ptrace
+; before building anything. selinuxfs is labelled `security_t`, so the
+; traversal + read grants go to `apse_t` itself (the app-side
+; self-grant above is what the *debugger* inside the sandbox gets).
+(allow apse_t security_t (dir (search getattr)))
+(allow apse_t security_t (file (open read getattr)))
+(allow apse_app_t apse_app_t (dir (create getattr open search read watch add_name remove_name rmdir lock ioctl)))
+(allow apse_app_t apse_app_t (file (append create entrypoint execute execute_no_trans getattr map open read write unlink lock ioctl)))
+; Completeness pass (v2.25): the *entire* base `domain.te` self-grant
+; set, granted explicitly to `apse_app_t` instead of joining the
+; `domain` attribute. Line-by-line against `domain.te` (the macro
+; expansions are literal — raw CIL has no macros):
+;   `self:dir { list_dir_perms watch_dir_perms }` → the dir rule above
+;     (`list_dir_perms` adds `lock`/`ioctl` to what we already had;
+;     `watch` is inotify on our own dirs)
+;   `self:lnk_file { read_lnk_file_perms lock ioctl }` → the lnk_file
+;     rule in this block
+;   `self:file rw_file_perms` → the file rule above (`rw_file_perms`
+;     adds `ioctl`/`lock` — flock on our own files is the lockfile
+;     pattern; `map` is carried in the self rule itself — the
+;     tunable-gated case, kept for our own files only)
+;   `self:fifo_file rw_fifo_file_perms` (+ `manage_fifo_file_perms`
+;     under `fips_mode`, which is *on* on this box) → the fifo rule
+;     below, which is the `manage` superset
+;   `self:sem`/`self:shm` → the literal `create_sem_perms`/
+;     `create_shm_perms` expansions (those classes have no `ioctl`)
+;   `self:process { getcap fork getsched signal_perms }` → the
+;     process rule above (a superset)
+;   `domain:fd use` (`domain_fd_use`, on on this box — a dup of an
+;     app-created fd is checked against the *creator's* type, i.e.
+;     self) → the fd rule below
+;   `domain:key { link search }` (the `hide_broken_symptoms` hygiene
+;     block — a missing key grant degrades into confusing failures,
+;     not a clean EACCES) → the key rule below
+;   `file_type:file/chr_file/blk_file/lnk_file map` (gated by
+;     `domain_can_mmap_files`, *off* on this box — so even mozilla_t
+;     and mplayer_t don't get it; check with `getsebool`, the
+;     sesearch `:True` annotation is the condition's polarity, not
+;     the value) → deliberately *not* mirrored (dropped in v2.28 as
+;     too broad: `file_type` is the whole file class — revisit on a
+;     `map` denial; the self rule keeps `map` on our own files)
+;   `fips_mode`: `kernel_read_kernel_sysctls` (a /proc/sys *content*
+;     grant) is the block's only non-self rule and is deliberately
+;     *not* mirrored — the v2.24 /proc design keeps content access
+;     closed until a denial asks for it (the README's tuning notes)
+; Why not `typeattribute apse_app_t domain`: the attribute is
+; two-sided, and the side that matters is the one where `domain`
+; is the *subject*. Joining it adds every active `domain → X`
+; rule to the app — 121 of them across 74 host types (126/76
+; counting the rules gated by off-tunables), measured against
+; the live avtab: `dir`/`file`/`lnk_file` reads across
+; `base_file_type`/`base_ro_file_type`/`security_t`/
+; `selinux_config_t`/`var_log_t` and the user/man/font/locale
+; families, `context translate`+its socket to `setrans_t` (the
+; context-translation daemon), `connectto`+`dbus send_msg` to
+; `systemd_resolved_t`, `system module_request` to `kernel_t`
+; (the `domain_kernel_load_modules` tunable is on), `process
+; {sigchld signull}` probes to `init_t`/`sysadm_t`/
+; `unconfined_t`/`abrt_*`/`spc_t`/`livecd_t`/`install_t`, and
+; socket-receive grants against
+; `unconfined_domain_type`/`netlabel_peer_t`/`ipsec_spd_t` (plus
+; `AF_PACKET` against `unlabeled_t`). That is the app→host
+; *escape* direction — the exact asymmetry the sandbox exists to
+; enforce (the intended direction is the reverse: the host user
+; may kill the app, as with a rootless podman container, but the
+; app may never reach the host). In the *normal* sandbox most of
+; it is gated anyway — the private pidns hides host PIDs (so the
+; `process` probes are moot), the rebuilt rootfs hides host
+; inodes (so the file grants reach only what a profile
+; bind-mounts in), and nono's seccomp floor filters the sockets
+; and the `mount`/`AF_PACKET` syscalls — which is precisely why
+; `container_t` can be a `domain` member without incident: a
+; privileged container *runtime* domain (260 attributes, incl.
+; `can_load_policy`/`can_setenforce` — the svirt orchestrator of
+; a private pidns with mapped uids), not a confined application.
+; But apse's primary controls (ns/landlock/seccomp) are all
+; built by apse itself, in one process tree, and the app runs as
+; its *real* uid (no uid mapping, decision #9) — it lacks
+; podman's uid-isolation safety net — so the SELinux module is
+; the *independent second layer* (defense in depth):
+; pre-emptively granting it the full `domain` subject-side reach
+; would disarm that backstop the moment a primary control has a
+; hole. The *other* side (`X → domain`, 851 active rules, e.g.
+; `unconfined_domain_type → domain: process {signal sigkill …}
+; file … socket …`) is the host→app direction and is fine by
+; design — *not* a reason to reject the attribute (the host user
+; managing its own app is the podman model; joining would simply
+; broaden our audited `unconfined_t → apse_app_t: process …`
+; line into the full surface, which is within the same-user
+; threat model). (The base process neverallows are *not* a
+; blocker either: the FSP 45.24 source carries three — `domain →
+; ~domain:process {transition dyntransition}` (domain.te:59) and
+; the two wider ones at :116-117 — but the installed policy
+; enforces none of them (the transitions the module declares
+; today sit squarely in their covered directions and have loaded
+; cleanly in enforcing since v2.13 — a violation is refused at
+; `semodule -i`), and joining adds none: the module declares no
+; transition from `apse_app_t` as subject, and the ones it does
+; declare keep their subjects' membership.) The remaining reason
+; is maintenance: base drift — a future `domain.te` change (a
+; tunable flip, a new grant) would reach the app silently; the
+; explicit mirror is audited in the enforcing-mode tuning loop (a
+; denial → a grant). All self-grants are MCS-bounded in effect:
+; a single-level `s0:cN` subject dominates only same-category
+; objects.
+(allow apse_app_t apse_app_t (fd (use)))
+(allow apse_app_t apse_app_t (key (link search)))
+; task 8.8: `ip` (iproute2) calls `capset(2)` on itself at startup
+; (capability normalisation — the audit target is always the
+; caller's own context: `capset` has no target-pid argument).
+; Self-only and privilege-neutral here: the process holds no
+; permitted capabilities (real uid, setuid stripped), so `capset`
+; can only clear or permute bits it already has — it cannot grant
+; any. Without it `ip` exits 1 before it even opens the netlink
+; socket (audit-verified 2026-11-13).
+(allow apse_app_t apse_app_t (process (setcap)))
+; task 8.8: the RT netlink wave — the functional half of the
+; `ip` denial class. There is no `sockcreate` transition for
+; `apse_app_t`, so a socket the app creates is born with the
+; creator's own context (audit-verified: tctx == sctx) and every
+; operation below is self-targeted (MCS-bounded, as all
+; self-grants are): the app can only ever touch sockets *it*
+; created. `netlink_route_socket` is the RTNL family
+; (`ip link`/`addr`/`route`/`neigh`); other families surface
+; separately if a tool needs them. `netlink_audit_socket` is
+; deliberately *not* granted (reading the audit stream is the
+; 8.7 debugger's business, not the app's). `getattr` is
+; `getsockname` (a distinct check on this kernel, the same
+; pattern as stat-through-symlink). On this kernel the netlink
+; classes carry *additional* `nlmsg_*` permissions (beyond
+; plain `read`/`write`): recvmsg checks `nlmsg_read`, sendmsg
+; `nlmsg_write` (audit-verified) — the standard netlink talk
+; pair.
+(allow apse_app_t apse_app_t (netlink_route_socket (bind create getattr nlmsg_read nlmsg_write read write setopt)))
+(allow apse_app_t apse_app_t (sem (associate create destroy getattr read write setattr unix_read unix_write)))
+(allow apse_app_t apse_app_t (shm (associate create destroy getattr lock read write setattr unix_read unix_write)))
+; the app's *own* pipes and named pipes: the `manage_fifo_file_perms`
+; set (the `fips_mode` variant of `domain.te` — on on this box), so
+; the app can mkfifo, open, chmod, rename and unlink its own fifos,
+; not just read/write them; covers the shell-pipeline case (sh
+; `fstat`s the pipe ends — getattr) too. Every intra-app pipeline
+; without it is EACCES; mirror of the apse_t self-fifo rule above.
+(allow apse_app_t apse_app_t (fifo_file (create open getattr setattr read write append rename link unlink ioctl lock)))
 ; the app's shell (exec'd via /bin/sh or a subshell): entrypoint
 ; is the check of the *new* (exec-context) context at the apse_t
 ; → apse_app_t exec, execute_no_trans the same-type subshell
@@ -405,6 +982,14 @@
 ; start needs the sidecar's stale-socket probe to clear it.
 (allow apse_app_t user_tmp_t (sock_file (create getattr open read write unlink)))
 (allow apse_app_t user_tmp_t (unix_stream_socket (accept bind connectto create getattr read write)))
+; decision #47: the app's reach into the `x/` subdir: path
+; traversal (the `x/` dir is a bound-in inode, `search`/
+; `getattr` on it) and the `XAUTHORITY` read (the MIT auth file
+; is `apse_xsocket_t` — it inherits the parent's label; the
+; socket itself is `apse_t` via the kernel's graft on bind, so
+; the connect lands on the `apse_t` grants above).
+(allow apse_app_t apse_xsocket_t (dir (getattr open search)))
+(allow apse_app_t apse_xsocket_t (file (getattr open read)))
 ; the sandbox's own /tmp is a fresh tmpfs: its mount root carries
 ; the unlabeled-mount default label tmpfs_t (filecons do not
 ; label fresh inodes on unlabeled mounts — the /tmp filecon
@@ -419,7 +1004,7 @@
 ; context, LESSONS #42) stage their temp files in the host's `/tmp`.
 (allow apse_app_t tmp_t (dir (getattr open read search write add_name remove_name)))
 (allow apse_app_t tmp_t (file (append create getattr map open read write unlink)))
-(allow apse_app_t tmpfs_t (dir (getattr open search read)))
+(allow apse_app_t tmpfs_t (dir (add_name getattr open search read write)))
 (allow apse_app_t tmpfs_t (file (append create getattr map open read write unlink)))
 (allow apse_app_t session_dbusd_tmp_t (sock_file (getattr open read write)))
 (allow apse_app_t unconfined_dbusd_t (unix_stream_socket (accept connectto getattr read write getopt setopt)))
@@ -428,26 +1013,56 @@
 (allow unconfined_dbusd_t apse_app_t (dbus (send_msg)))
 (allow apse_app_t unconfined_t (dbus (send_msg)))
 (allow apse_app_t node_t (node (recvfrom sendto tcp_recv tcp_send udp_recv udp_send)))
+; the implicit local-addr bind during connect(2) triggers a
+; node_bind check on the source address (non-fatal but noisy)
+(allow apse_app_t node_t (tcp_socket (node_bind)))
+; the app's tcp connect to host listeners on ephemeral ports
+; (the shared-netns sandbox inherits the host's loopback, and a
+; test-side or service-side listener is always on an ephemeral port)
+(allow apse_app_t ephemeral_port_t (tcp_socket (name_connect)))
+; /run/systemd: python3 probes it during startup to detect the
+; systemd session; the sandbox's fresh /run tmpfs carries it
+(allow apse_app_t init_var_run_t (dir (getattr search)))
+; /run/systemd/resolve: python3's startup probes it for
+; systemd-resolved detection (the search is non-fatal but noisy)
+(allow apse_app_t systemd_resolved_var_run_t (dir (getattr search)))
+; /run/systemd/resolve/stub-resolv.conf: python3's resolver
+; reads it for the DNS config (the file is net_conf_t)
+(allow apse_app_t net_conf_t (file (getattr open read)))
 ; the app's own unix sockets (socketpairs, local listeners):
 ; same socket-class self-permissions as its tcp/udp rule set
 (allow apse_app_t apse_app_t (unix_stream_socket (accept bind connect connectto create getattr read write getopt setopt listen)))
-; the app's own /proc/self/exe symlink carries its own type (the
-; genfs rule labels /proc/*/exe with the exec'd file's type), so a
-; lib that resolves its own path (and `stat /proc/self/exe` in
-; general) reads a `apse_app_t` lnk_file, not a `proc_t` one.
-(allow apse_app_t apse_app_t (lnk_file (read)))
+; the app's own /proc/<pid> pident links (cwd/exe/root) carry the
+; process's own context (the whole /proc/<pid>/ tree, LESSONS
+; #45), so a lib that resolves its own path (and `stat
+; /proc/self/exe` in general) hits an `apse_app_t` lnk_file, not a
+; `proc_t` one. `read` (the readlink) and `getattr` (the lstat that
+; yields the target name — without it `ls -la /proc/self` prints
+; `l??????????`, LESSONS #61) are separate checks. `lock` (F_SETLK on
+; an open link fd) and `ioctl` (an ioctl on the link's own fd — the
+; full `domain.te` self-grant shape, v2.25) round it out. The self
+; grant is MCS-bounded in effect (the note on the dir:ioctl rule
+; below)
+(allow apse_app_t apse_app_t (lnk_file (getattr lock read ioctl)))
 ; pipes the app creates for itself (its own child's stdio, internal
 ; plumbing) carry the app's own type; FIONBIO on one is a plain
 ; `ioctl` (0x542a), as bash and friends do on any pipe.
 (allow apse_app_t apse_app_t (fifo_file (getattr ioctl read write)))
-(allow apse_app_t apse_app_t (tcp_socket (create getattr name_bind connect read write getopt setopt)))
+(allow apse_app_t apse_app_t (tcp_socket (bind create getattr name_bind connect read write getopt setopt)))
 (allow apse_app_t apse_app_t (udp_socket (create getattr name_bind connect read write getopt setopt)))
-(allow apse_app_t null_device_t (chr_file (open read write getattr ioctl)))
-(allow apse_app_t urandom_device_t (chr_file (open read write getattr ioctl)))
-(allow apse_app_t random_device_t (chr_file (getattr)))
-(allow apse_app_t zero_device_t (chr_file (getattr)))
+; the standard /dev nodes the build binds in (the bind keeps their
+; genfs labels — `null_device_t` covers both /dev/null and
+; /dev/full): the app's stdio and entropy plumbing. The profiles
+; mimic the base policy's user-session grants: the `domain` set
+; for null/zero/urandom/tty; the usertype-only read set for
+; /dev/random. `write` on /dev/urandom is not in the base set
+; (the `domain` grant is read-only), so it is dropped
+(allow apse_app_t null_device_t (chr_file (append getattr ioctl lock open read write)))
+(allow apse_app_t urandom_device_t (chr_file (getattr ioctl lock open read)))
+(allow apse_app_t random_device_t (chr_file (getattr ioctl lock open read)))
+(allow apse_app_t zero_device_t (chr_file (append getattr ioctl lock map open read write)))
 (allow apse_app_t ptmx_t (chr_file (open read write getattr ioctl)))
-(allow apse_app_t devtty_t (chr_file (open read write getattr ioctl)))
+(allow apse_app_t devtty_t (chr_file (append getattr ioctl lock open read write)))
 ; the sandbox's `/dev/ptmx` is a relative symlink into the fresh
 ; devpts instance (the build's step 5, decision #39), so the symlink
 ; itself carries the fresh tmpfs's default label (tmpfs_t), not
@@ -456,11 +1071,21 @@
 ; /dev/pts/ptmx), and the dynamically created slaves are
 ; user_devpts_t (the same genfs match the host's /dev/pts/N get).
 ; grantpt/unlockpt (TIOCSPTLCK/TIOCGPTN) are ioctls on the master;
-; winch handling is an ioctl on the slave.
-(allow apse_app_t tmpfs_t (lnk_file (read)))
-(allow apse_app_t devpts_t (dir (getattr search)))
+; winch handling is an ioctl on the slave. `ls -la /dev` lstats the
+; link itself: `getattr` is a separate check from `read` (without
+; it the entry prints `l??????????` — getdents knows it is a link,
+; the lstat is denied, the target name never appears)
+(allow apse_app_t tmpfs_t (lnk_file (getattr read)))
+; fish maps its controlling tty back to a `/dev/pts/<N>` name by
+; enumerating the (fresh, per-instance) devpts root: the direct
+; grant is the base guest set (`ioctl lock read`, the `read` being
+; the readdir), `open`/`search`/`getattr` for the root come from
+; the `filesystem_type:dir` grant below (devpts_t is in the
+; attribute); the `user_devpts_t` slaves match the base guest
+; profile (append/lock/setattr included)
+(allow apse_app_t devpts_t (dir (ioctl lock read)))
 (allow apse_app_t devpts_t (chr_file (open read write getattr ioctl)))
-(allow apse_app_t user_devpts_t (chr_file (open read write getattr ioctl)))
+(allow apse_app_t user_devpts_t (chr_file (append getattr ioctl lock open read setattr write)))
 ; the compositor's keymap file: wlroots writes each client's XKB
 ; keymap to a shm file (`/dev/shm/wlroots-*` — `user_tmp_t`, the
 ; file transition a `unconfined_t` creator gets there), hands the
@@ -469,35 +1094,213 @@
 ; `map` (plus the plain file reads for completeness).
 (allow apse_app_t user_tmp_t (file (getattr open read map)))
 (allow apse_app_t dri_device_t (chr_file (open read write getattr)))
-(allow apse_app_t proc_t (dir (getattr search)))
+; `ps` lists the process table: `open` for the `opendir` call and
+; `read` (readdir) for the enumeration of /proc. The /proc/<pid>
+; entries themselves take the target process's own context (on this
+; kernel the whole /proc/<pid>/ tree is labeled with it, LESSONS
+; #45), so the files under them are the self grant below
+(allow apse_app_t proc_t (dir (getattr open read search)))
 (allow apse_app_t proc_t (file (getattr open read)))
-(allow apse_app_t proc_t (lnk_file (read)))
+; the top-level /proc self-links (self, cwd, exe, root,
+; thread-self, mounts) are proc_t by the genfs rule; `ls /proc`
+; readlinks them (`read`) and lstats them (`getattr` — the target
+; name; without it the entry prints `l??????????`)
+(allow apse_app_t proc_t (lnk_file (getattr read)))
+; `/proc/net` is a *relative* symlink to `self/net` (the
+; process's own net view — the /proc/<pid>/net dir is self-
+; labeled, its files are proc_net_t): following it needs `read`
+; on the link (the follow check), `ls /proc` lstats it. The
+; content behind is read-only network state (in the sandbox, the
+; private netns — loopback only), so file open/read and the
+; can/ip/… subdirs' enumeration are granted, no write
+(allow apse_app_t proc_net_t (lnk_file (getattr read)))
+(allow apse_app_t proc_net_t (file (getattr open read)))
+(allow apse_app_t proc_net_t (dir (getattr open read search)))
+; `ls /proc` stats every top-level entry, most with their own
+; type — getattr only (stat, no content). The two base-policy
+; attributes collapse the whole family: `proc_type` (the /proc/*
+; genfs types) and `sysctl_type` (the /proc/sys/* subtree types).
+; `getattr` is the stat — it carries no content, so the grant
+; covers every *current and future* entry (a new /proc type needs
+; no new rule — that was the whack-a-mole of the earlier tuning
+; rounds; the base policy expresses the same as one attribute,
+; e.g. container_userns_t targets `proc_type` once). The libsepol
+; CIL reader takes ONE class per `allow` (LESSONS #67), so each
+; attribute still spells one rule per class. Content access
+; (open/read) stays per-type below. `mtrr_device_t` is the one
+; /proc type in neither attribute — a single-rule exception.
+(allow apse_app_t proc_type (file (getattr)))
+(allow apse_app_t proc_type (dir (getattr)))
+(allow apse_app_t proc_type (lnk_file (getattr)))
+(allow apse_app_t sysctl_type (file (getattr)))
+(allow apse_app_t sysctl_type (dir (getattr)))
+(allow apse_app_t sysctl_type (lnk_file (getattr)))
+(allow apse_app_t mtrr_device_t (file (getattr)))
+; `df` (even with an explicit path) `statfs`es the root of every
+; mount it sees; the statfs is mediated against the *filesystem*
+; type of the mounted fs — the `filesystem` class, the
+; `filesystem_type` attribute family (fresh tmpfs mounts, the
+; btrfs root, /proc, /sys, cgroup2, …). `getattr` = superblock
+; metadata (fs type, size, free) — no content, so one attribute
+; grant covers every mount the app may stat
+(allow apse_app_t filesystem_type (filesystem (getattr)))
+; the attribute's `dir` side: `getattr`/`open`/`search` on the
+; root dir of any of those mounts — this is what carries the
+; devpts root enumeration (fish, above) now that the direct
+; `devpts_t:dir` grant is the base guest set
+(allow apse_app_t filesystem_type (dir (getattr open search)))
+; The broad `file_type:* map` grant that lived here (v2.25 — the
+; PROT_NONE case of the `domain_can_mmap_files` tunable; content-
+; free, but on the *whole file class*) was dropped in v2.28 as
+; too broad for the default position. A/B-verified inert on this
+; kernel: identical `mmap()` behavior with it present (v2.27) and
+; absent, zero new denials, and the v2.25 per-prot premise
+; (LESSONS #68) produced no denial where its model predicts one —
+; on this kernel file access is gated by `open()`. Revisit on an
+; *actual* `map` AVC — the likely source is a future
+; kernel/Fedora update: the vanilla 7.2.15 source does wire the
+; 7.2 replacement `mmap_file` hook (a `FILE__MAP` + per-prot
+; check) into the `mmap()` and `mremap` paths (LESSONS #71). The
+; per-type `map` grants (tmp_t, user_tmp_t, the state tree, the
+; self rule) stay — the `domain.te` shape, and they cover those
+; hook paths.
 (allow apse_app_t security_t (filesystem (getattr)))
-(allow apse_app_t sysfs_t (dir (getattr search)))
+; `ps` walks the /sys CPU/NUMA tree (/sys/devices/system/…) for the
+; processor count: `open`/`read` for the enumeration, `search` for
+; the path components
+(allow apse_app_t sysfs_t (dir (getattr open read search)))
 (allow apse_app_t sysfs_t (file (getattr open read)))
-(allow apse_app_t var_run_t (dir (getattr search)))
+; `ps` stats its own process's /proc/<pid> dir with a tty probe
+; ioctl (TIOCGPTN). The self grant is MCS-bounded in effect: a
+; single-level `s0:cN` subject dominates only objects at the same
+; category, so it never reaches another instance's processes
+(allow apse_app_t apse_app_t (dir (ioctl)))
 (allow apse_app_t selinux_config_t (dir (getattr search)))
 (allow apse_app_t selinux_config_t (file (getattr open read)))
 (allow apse_app_t cgroup_t (dir (getattr open search read)))
 (allow apse_app_t cgroup_t (file (getattr open read)))
-(allow apse_app_t etc_t (dir (getattr open search read)))
-(allow apse_app_t etc_t (file (getattr open read)))
-(allow apse_app_t root_t (dir (search)))
+; v2.26 (the `????` fix, revised the same day): a confined
+; `ls -l /etc` showed `d??????????` / `l??????????` for ~42
+; entries. Their inodes carry the base policy's *dedicated*
+; config types (`auditd_etc_t`, `avahi_conf_t`, `bluetooth_conf_t`,
+; `cupsd_etc_t`, `dbusd_etc_t`, `dhcp_etc_t`, `dnsmasq_etc_t`,
+; `exports_t`, `firewalld_etc_rw_t`, `ipsec_key_file_t`,
+; `kmscon_conf_t`, `lvm_etc_t`, `mcelog_etc_t`, `modules_conf_t`,
+; `named_conf_t`, `net_conf_t`, `NetworkManager_etc_t`,
+; `openvpn_etc_t`, `pppd_etc_t`, `samba_etc_t`, `sssd_conf_t`,
+; `syslog_conf_t`, `system_cron_spool_t`, `tuned_etc_t`,
+; `vmtools_unconfined_exec_t`, `locale_t`, …) — not `etc_t` (the
+; rules above cover it) — and none of them had a rule, so
+; `stat(2)` on each inode was denied. Listing itself worked (the
+; /etc dir is `etc_t`: `dir read`/`search`), which is why the
+; names were visible but the metadata was not.
+;
+; First cut (d79fc41): the same read-only set pointed at
+; `non_auth_file_type` (3213 members) — that cleared all 42 (42 →
+; 4, only `shadow_t` left). But that attribute is broader than the
+; `domain` baseline: the base policy's `domain` attribute targets
+; *no* `non_auth_file_type` rule at all (verified as-written with
+; `sesearch -ds -s domain -A -c filesystem` — its broad reads come
+; from the `files_unconfined_type` *source* side, unconfined-only,
+; plus named types), and the only Fedora rules that target
+; `non_auth_file_type` are system tools (tmpfiles, restorecon).
+;
+; Revised grant (user's least-privilege call, 2026-11-13): exactly
+; the `domain` baseline file read set, as written, on the two
+; base sets only — `base_file_type` (23 members: `etc_t`,
+; `system_conf_t`, `etc_runtime_t`, `usr_t`, `bin_t`, `lib_t`,
+; …) and `base_ro_file_type` (11, all ⊆ the former). Read-only:
+; no `write`/`create`/`add_name`/`remove_name`/`setattr`/
+; `execute*`; `open`/`ioctl`/`lock` are the read-class verbs the
+; domain set carries.
+;
+; Deliberate cost: the ~28 dedicated config types are members of
+; *neither* base set (verified with `seinfo -x`), so they remain
+; `????` in `ls -l /etc` (count back to 45: those, plus the four
+; `shadow_t` auth files, which `domain` cannot stat either — only
+; the off-gated `file_type:map`; `dontaudit`'d, so no audit spam).
+; That is cosmetic: the app cannot use those files meaningfully
+; anyway, and an app that actually needs one gets a dedicated
+; rule on denial — the tuning principle. Enumerating the ~28
+; types individually was considered and rejected as the same
+; distro-relabel fragility the exec world has (task 8.8). The
+; v2.24/2.25 /proc closure is preserved: `sysctl_kernel_t`/
+; `sysctl_net_t`/`sysctl_vm_t` and `proc_net_t` are members of
+; neither base set. (The `????` consequence is superseded by
+; the `non_security_file_type` grant below — same day.)
+;
+; `apse_t` gets no such grant: the supervisor reads no broad file
+; set, and the denial-driven principle applies to it too.
+;
+; Verified in enforcing mode (2026-11-13, both cuts): the first
+; cut took the `????` count 42 → 4; this cut takes it back to 45
+; (the dedicated types incl. `hosts`/`hostname`/`machine-id`/
+; `localtime`/`resolv.conf` — the task 8.10 per-instance files —
+; plus the four shadow files), and the run produced no new
+; denials of any kind.
+; Same-day follow-up (user's call): the `????` trade is reopened
+; at the metadata level only. `non_security_file_type` (3205
+; members, ⊂ `non_auth_file_type`; it excludes the security
+; files — `auditd_etc_t`/`auditd_log_t`, the SELinux config and
+; store types, `krb5_keytab_t`) takes `dir:getattr` (the lstat)
+; and `lnk_file:{getattr,read}` (the readlink): no `open`/`read`
+; on any class, no `file` class. The dedicated config types
+; (save `auditd_etc_t`) clear again; what stays `????` is the
+; audit config plus the four `shadow_t` auth files (both outside
+; the attribute). The `base_file_type` `lnk_file` rule goes:
+; both base sets are ⊆ the attribute, so the grant is subsumed.
+(allow apse_app_t base_file_type (dir (getattr open search)))
+(allow apse_app_t base_ro_file_type (dir (ioctl lock read)))
+(allow apse_app_t base_ro_file_type (file (getattr ioctl lock open read)))
+(allow apse_app_t non_security_file_type (dir (getattr)))
+(allow apse_app_t non_security_file_type (lnk_file (getattr read)))
+; task 8.10: the per-instance /etc files — read-only (no
+; write/setattr: a write through /etc/hosts would land in the
+; scratch, but the app must not be able to mutate its own
+; identity; the Landlock floor is Read-only for the same
+; reason). The /etc dir itself is reachable through the
+; `base_file_type` `etc_t` traversal grant above
+(allow apse_app_t apse_etc_t (file (getattr open read)))
 (allow apse_app_t home_root_t (dir (getattr open read search)))
 (allow apse_app_t user_home_dir_t (dir (getattr open search read)))
-(allow apse_app_t user_home_t (dir (create getattr open search read write add_name remove_name)))
-(allow apse_app_t cache_home_t (dir (create getattr open search read write add_name remove_name)))
-; `lock`/`watch`: fish takes a lock and an inotify watch on its
-; config dir (live-reload)
-(allow apse_app_t config_home_t (dir (create getattr open search read write add_name remove_name lock watch)))
-(allow apse_app_t data_home_t (dir (create getattr open search read write add_name remove_name)))
-(allow apse_app_t gconf_home_t (dir (create getattr open search read write add_name remove_name)))
-(allow apse_app_t user_home_t (file (append create entrypoint execute execute_no_trans getattr map open read write unlink)))
-(allow apse_app_t cache_home_t (file (append create getattr map open read write unlink)))
-(allow apse_app_t config_home_t (file (append create getattr map open read write unlink)))
-(allow apse_app_t data_home_t (file (append create getattr map open read write unlink)))
-(allow apse_app_t gconf_home_t (file (append create getattr map open read write unlink)))
-(allow apse_app_t bin_t (file (entrypoint execute execute_no_trans getattr map open read)))
+; decision #43 (and #44: the private home is the only mode): the
+; app's whole home and XDG set resolves into the per-app state
+; tree, whose inodes are `apse_state_t` — so every grant the app
+; has on its home applies here, incl. `lock`/`watch_reads` (fish
+; takes a lock and an inotify watch on its config dir — live-
+; reload; on this kernel inotify checks `watch_reads`, not
+; `watch`), the `setattr`/`rename` pair (fish's atomic save —
+; write a temp file, `fchmod`/`ftruncate` it, then `rename` it
+; over the final name), and `ioctl` (dash probes the script file
+; it is running with TCGETS — a no-op on regular files, denied
+; only in the audit sense). The `home_root_t`/`user_home_dir_t`
+; traversal above is the path prefix the app needs to reach the
+; tree's mount point (its `$HOME` string).
+; `entrypoint`: the check of the *new* (exec-context) context at
+; the `apse_t` → `apse_app_t` exec when B execs a file out of the
+; private home; `execute_no_trans`: the app's own children
+; re-execing such a file (they stay `apse_app_t` — no transition
+; rule from the app type).
+(allow apse_app_t apse_state_t (dir (create getattr open search read write add_name remove_name lock watch watch_reads)))
+(allow apse_app_t apse_state_t (file (append create entrypoint execute execute_no_trans getattr ioctl map open read write setattr rename unlink)))
+; task 8.9 tuning (the zero-denial loop on the `ensure_shim`
+; compile): the on-demand shim compiler is vforked by S (the
+; `cc` itself stays `apse_t` under the pinned exec context —
+; LESSONS #42), but its `collect2`/`ld` children hit the
+; `apse_t → bin_t` transition above and run as `apse_app_t` in
+; the *host* mount view, where they probe the real home's
+; `.local`/`.cargo`/`src` while linking. Traversal-only
+; (`search`/`getattr`, no `read`): the in-sandbox app resolves
+; `/home/<user>` to the private tree and can never reach these
+; inodes, so the grant serves only those compiler children.
+(allow apse_app_t user_home_t (dir (getattr search)))
+(allow apse_app_t gconf_home_t (dir (getattr search)))
+; `ioctl`: at exec, the loader (and some apps, e.g. nroff) probe
+; the file with a tty ioctl (TCGETS2) — checked against the file's
+; type (the same class as the shim's TCGETSID, LESSONS #40); the
+; probe fails with ENOTTY either way, so `ioctl` is all that is
+; needed for it to behave as out-of-sandbox
+(allow apse_app_t bin_t (file (entrypoint execute execute_no_trans getattr ioctl map open read)))
 ; `ioctl`: the shim's `ld.so` runs before the `xserver_t` transition
 ; settles, in `apse_app_t`; it probes candidate `.so` files with
 ; `TCGETSID` (its `isatty`-style check) and that ioctl is checked
@@ -513,17 +1316,50 @@
 (allow apse_app_t apse_shim_t (file (execute getattr map open read)))
 (allow apse_app_t apse_shim_t (fd (use)))
 (allow apse_app_t usr_t (file (entrypoint execute execute_no_trans getattr map open read)))
+; task 8.8: the child-level exec world as the *attribute*
+; `application_exec_type` — the dedicated per-purpose types
+; (`ifconfig_exec_t`, `hostname_exec_t`, `ping_exec_t`,
+; `journalctl_exec_t`, …): the denial class this task exists for
+; — none of them had a rule here, so an in-sandbox shell could
+; not even *start* them. 311 compiled members, a strict subset of
+; `exec_type` (1048) excluding init scripts and server daemons
+; *and* the generic catch-alls — `bin_t`/`shell_exec_t`/`usr_t`
+; are *not* members, so their enumerated rules stay (above). No
+; `noatsecure`: a setuid exec runs setuid-stripped (the app is
+; the user's real uid, so DAC stays the backstop — a setuid
+; binary the app could already read gains no privilege); with no
+; transition rule matching, the child stays `apse_app_t`
+; (`execute_no_trans`) and inherits the whole envelope (landlock
+; can only shrink across exec, the seccomp filter, the
+; namespaces, the MCS category) — the grant widens *which*
+; binaries load, not *what* the process can do. The *functional*
+; grants the tools then need (e.g. `netlink` for `ip`) are
+; separate per-tool rules.
+(allow apse_app_t application_exec_type (file (entrypoint execute execute_no_trans getattr map open read ioctl)))
 ; the app resolves and stats the system trees it execs from
 ; (path lookup = search on every dir of the path; stat = getattr;
-; symlinked components = lnk_file read — without these even
-; `stat /` and PATH lookup fail):
-(allow apse_app_t bin_t (dir (getattr search)))
-(allow apse_app_t bin_t (lnk_file (read)))
-; `read` (readdir) covers fontconfig's enumeration of the
-; conf.d-style dirs under /usr/share (conf.avail) — a plain
-; stat (getattr) cannot list their entries.
-(allow apse_app_t usr_t (dir (getattr open read search)))
-(allow apse_app_t usr_t (lnk_file (read)))
+; symlinked components = lnk_file read for readlink, and — on this
+; kernel — a distinct `getattr` for `stat()` through the link;
+; without these even `stat /` and PATH lookup fail):
+; fish's completion system enumerates /usr/bin and /bin to list
+; the available commands: `open` for the `opendir` call, `read`
+; (readdir) for the enumeration
+; the same completion then stats *every enumerated entry*: Fedora
+; labels most of /usr/bin/* and /usr/libexec/* with per-purpose
+; exec types (lvm_exec_t, iptables_exec_t, systemd_systemctl_exec_t,
+; …) that sit in *neither* base set, so the base-set grants reach
+; only the base-set-labelled entries (`bin_t`, `shell_exec_t`).
+; The symlinks among them are covered by the
+; `non_security_file_type` `lnk_file` grant (every `exec_type`
+; member is in the attribute — seinfo-verified); the regular
+; files need this explicit `file:getattr` for the `exec_type`
+; members *outside* `application_exec_type` (the remainder: init
+; scripts, daemons, inetd services — e.g. an `ls -l /usr/sbin`
+; scan): no attribute grant in this module reaches them (the 311
+; `application_exec_type` members get `getattr` from the
+; attribute grant above, the base-set members from their own
+; rules; readlink is a separate check on this kernel)
+(allow apse_app_t exec_type (file (getattr)))
 ; fontconfig's directory scans: the system tree and the user's
 ; `~/.local/share/fonts`; `$XDG_DATA_HOME` enumeration stats every
 ; subdirectory, including flatpak_home_t. `cpu_online_t` is
@@ -555,9 +1391,11 @@
 (allow apse_app_t user_fonts_cache_t (file (getattr open read map)))
 (allow apse_app_t flatpak_home_t (dir (getattr search read)))
 (allow apse_app_t cpu_online_t (file (getattr open read)))
-(allow apse_app_t lib_t (lnk_file (read)))
-(allow apse_app_t etc_t (lnk_file (read)))
-(allow apse_app_t root_t (dir (getattr search)))
+; `open`/`read`: `ls /` — `open(2)` on a directory is checked
+; against `dir:open` (the same trap as the fontconfig dirs,
+; LESSONS #35: a `read`-only grant still fails the open), and the
+; subsequent `getdents` needs `read`
+(allow apse_app_t root_t (dir (getattr open search read)))
 ; glibc/bash NSS lookups (getpwuid): /etc/passwd
 (allow apse_app_t passwd_file_t (file (getattr open read)))
 ; fstat on the host-created stdio pipes inherited into the sandbox
@@ -565,28 +1403,63 @@
 ; the dynamic linker itself: open (its fstat) plus execute/map/read
 (allow apse_app_t ld_so_t (file (execute map open read getattr)))
 (allow apse_app_t ld_so_cache_t (file (getattr map open read)))
-(allow apse_app_t locale_t (dir (search)))
+; `getattr`: git (and glibc) stat /usr/share/locale for
+; translations before falling back to the C locale
+(allow apse_app_t locale_t (dir (getattr search)))
 (allow apse_app_t locale_t (file (getattr map open read)))
+; man: stats the man search dirs, enumerates the section
+; subdirs (`man1`/`man6`/`man8` — `open`/`read`, the same
+; dir-open trap), and reads the page files (all `man_t`); no
+; cache access needed — a miss is a clean "No manual entry"
+(allow apse_app_t man_t (dir (getattr open search read)))
+; `ioctl`: man queries the page file's extents (FS_IOC_FIEMAP)
+; before reading it — a read-only probe
+(allow apse_app_t man_t (file (getattr ioctl open read)))
+; `ls /` stats every entry of the root dir; /afs (mnt_t) is the
+; one unmasked entry whose type is not covered above
+(allow apse_app_t mnt_t (dir (getattr open search read)))
 ; ls formatting mtimes: tzset reads /etc/localtime, a symlink
 ; (labeled locale_t, not etc_t) into the zoneinfo tree
 (allow apse_app_t locale_t (lnk_file (read)))
-; `getattr` on the lib dirs: import mechanisms (python) stat the
-; search paths before traversing them
-(allow apse_app_t lib_t (dir (getattr search)))
-(allow apse_app_t lib_t (lnk_file (read)))
 ; /proc/sys: platform/runtime introspection (read-only; the values
 ; are kernel-constant, not instance data)
 (allow apse_app_t sysctl_t (dir (getattr search)))
+; `/proc/sys/kernel` is its own type (like the vm/crypto subtrees
+; above); procps's `ps` walks it for `pid_max` (the process-table
+; size) and stats the dir on the way
+(allow apse_app_t sysctl_kernel_t (dir (getattr open read search)))
+(allow apse_app_t sysctl_kernel_t (file (getattr open read)))
+; `df` stats /proc/sys/fs/binfmt_misc to detect that mount:
+; `search` of the /proc/sys/fs dir (its own sysctl_* type, like
+; the kernel/vm/crypto subtrees above) and the stat of the entry
+(allow apse_app_t sysctl_fs_t (dir (getattr search)))
+(allow apse_app_t sysctl_fs_t (file (getattr open read)))
 ; `sysctl_vm_t` is the /proc/sys/vm subtree (a distinct type, not
 ; `sysctl_t`): foot's glibc stats it for runtime tuning.
 (allow apse_app_t sysctl_vm_t (dir (getattr search)))
 ; `/proc/sys/vm/overcommit_memory` has its own type; glibc's malloc
 ; runtime tuning reads it
 (allow apse_app_t sysctl_vm_overcommit_t (file (getattr open read)))
-(allow apse_app_t usr_t (dir (search)))
+; `/proc/sys/crypto` is its own type (the FIPS and af_alg kernel
+; knobs); the app's runtimes probe it at init
+(allow apse_app_t sysctl_crypto_t (dir (getattr search)))
+(allow apse_app_t sysctl_crypto_t (file (getattr open read)))
+; the system's cert stores: /etc/pki and /etc/ssl (`cert_t`), plus
+; the per-service stores the `cert_type` attribute covers — apps
+; read public keys / trust data from any of them. The grant profile
+; mimics the base sets' read-only attribute grants (the
+; `lnk_file` rule covers the hashed symlink tree under
+; /etc/ssl/certs); the app never writes trust data
+(allow apse_app_t cert_type (dir (getattr ioctl lock open read search)))
+(allow apse_app_t cert_type (file (getattr ioctl lock open read)))
+(allow apse_app_t cert_type (lnk_file (getattr read)))
 ; VFS superblock objects are stat'd during path lookup on some
-; mount types (`filesystem getattr`)
+; mount types (`filesystem getattr`): `fs_t` is the default sb
+; label and is *not* in `file_type`; the `file_type` grant (the
+; base guest profile) covers the file-labelled superblocks —
+; the fresh tmpfs trees, /proc, /sys, cgroup2, devpts
 (allow apse_app_t fs_t (filesystem (getattr)))
+(allow apse_app_t file_type (filesystem (getattr)))
 (allow apse_app_t xserver_t (unix_stream_socket (connectto read write)))
 (allow xserver_t apse_app_t (unix_stream_socket (read write)))
 ; the satellite's fds (the displayfd socketpair, the listening X
@@ -596,10 +1469,30 @@
 ; against the *creator's* type, not the file's
 (allow xserver_t apse_t (fd (use)))
 (allow xserver_t apse_t (unix_stream_socket (accept connectto getopt getattr read write shutdown)))
-; the `-auth` file: the sidecar leaves it to the server, which creates
-; it on startup (a fresh magic cookie) — needs create/append/write,
-; not just read
-(allow xserver_t user_tmp_t (file (append create getattr open read write)))
+; decision #47: the MIT auth file Xwayland creates on startup (a
+; fresh magic cookie — needs create/append/write, not just read)
+; and the `x/` dir it lives in, both `apse_xsocket_t` (the type's
+; comment has the labeling story). The `x/` subdir exists
+; precisely so these checks land on a module type: this module
+; no longer carries a `xserver_t → user_tmp_t` rule — pre-change
+; that triplet (file / sock_file / unix_stream_socket) was
+; module→*base* and is gone. Traversal into `x/` (the instance
+; dir and its ancestors are `user_tmp_t`) needs no module grant:
+; the base policy gives `xserver_t` dir search/add_name on
+; `user_tmp_t` via `userdom_filetrans_type`; the dir grant below
+; adds `write` for the VFS-level `MAY_WRITE` check a 7.3
+; `open(O_CREAT)` runs on the parent before creating the auth
+; file (`dentry_create` → `may_o_create` →
+; `inode_permission(dir, MAY_WRITE|MAY_EXEC)`, the `MAY_EXEC`
+; leg mapping to the `search` already granted). The X socket itself
+; is *not* `apse_xsocket_t`: on bind the kernel's graft copies
+; the socket object's SID (the creator's, `apse_t`) onto the
+; bound inode and the socket object keeps it — so the socket's
+; file- and socket-class checks land on `apse_t` (the `apse_t`
+; rules above; `xserver_t` never opens the socket by path, it
+; holds the handed-over fd — `fd:use`).
+(allow xserver_t apse_xsocket_t (dir (add_name getattr search write)))
+(allow xserver_t apse_xsocket_t (file (append create getattr open read write)))
 ; decision #37: the Xwayland satellite's own shim (the same
 ; mechanism, `SIGTERM`): its `xserver_t` transition changes the SID
 ; (the belt is cleared), and the satellite's glibc loader maps the
@@ -607,8 +1500,6 @@
 ; app's.
 (allow xserver_t apse_shim_t (file (execute getattr map open read)))
 (allow xserver_t apse_shim_t (fd (use)))
-(allow xserver_t user_tmp_t (sock_file (getattr open read)))
-(allow xserver_t user_tmp_t (unix_stream_socket (accept getattr read write)))
 ; Xwayland binds and listens its own X socket (the satellite
 ; hands a listening fd over to the compositor)
 (allow xserver_t xserver_t (unix_stream_socket (accept bind connect create getattr read write listen)))
@@ -619,5 +1510,58 @@
 (allow init_t apse_t (file (getattr ioctl open read)))
 (allow init_t apse_app_t (dir (getattr read search)))
 (allow init_t apse_app_t (file (getattr ioctl open read)))
+; the binary's filecon below lands on the root fs (a seclabel btrfs
+; here), whose sb carries `fs_t`: both the setxattr relabel path and
+; `may_create` then check `filesystem:associate`, whose *subject* is
+; the **new** label's SID (this type) — the base policy grants that
+; to the `file_type` attribute, which a module type is not a member
+; of, so an existing file labelled `bin_t` could never be relabelled
+; to `apse_exec_t` in enforcing mode (the October install went through
+; only because the tuning loop ran permissive).
+(allow apse_exec_t fs_t (filesystem (associate)))
 (filecon "/usr/local/bin/apse" file (system_u object_r apse_exec_t ((s0) (s0))))
 (filecon "/usr/bin/apse" file (system_u object_r apse_exec_t ((s0) (s0))))
+; the per-app state tree (decision #46): `matchpathcon`/`restorecon`
+; compute the *expected* context of an existing path from the
+; filecon table alone — the named filetrans that labels the
+; tree's inodes is invisible to them — so without this entry the
+; nearest match for everything under `$HOME/.local/state/apse` is
+; the gnome module's broader `HOME_DIR/\.local(/.*)?` →
+; `gconf_home_t`, and `restorecon -R` drags the whole tree back off
+; `apse_state_t` (the reverse of S's one-time migration walk). The
+; deeper path beats the broader catch-all the way the gnome
+; module's own `HOME_DIR/\.local/share(/.*)?` beats
+; `HOME_DIR/\.local(/.*)?` (the 3.11 matcher descends the path
+; tree to the deepest literal match; verified: `~/.local/share` is
+; `data_home_t` while `~/.local` stays `gconf_home_t`). `HOME_DIR`
+; is the 3.11 template keyword the store expands into
+; `file_contexts.homedirs` on install (`system_u` comes out as the
+; user's selinux user — `unconfined_u` here — exactly the label
+; S's relabel walk writes), and `any` covers the tree's dirs,
+; files, symlinks, sockets and fifos as with the gnome tree
+; entries. A *custom* `XDG_STATE_HOME` outside the default
+; location is out of reach of any filecon: that is exactly what
+; S's relabel walk self-heals (the `relabel_state_tree` comment).
+(filecon "HOME_DIR/\.local/state/apse(/.*)?" any (system_u object_r apse_state_t ((s0) (s0))))
+; decision #47: the X socket's home (the `x/` subdir of the
+; per-instance runtime dir; the type comment has the labeling
+; story). The static half, as with the state tree (decision
+; #46): without this entry, `matchpathcon`/`restorecon` see
+; only the userdomain module's `/run/user/[^/]+` →
+; `user_tmp_t` for the subdir and its contents, and a
+; `restorecon -R` would drag the auth file off `apse_xsocket_t`.
+; The `((s0) (s0))` level is the *static* baseline only: the
+; runtime level is the instance's MCS category (decision #48,
+; the satellite's relabel), which no filecon can express — a
+; `restorecon -R` therefore degrades the dir and the auth file
+; back to `s0` (fail-open: `s0` is the historical baseline,
+; dominated by every category), and the satellite's
+; `ensure_xdir` self-heals the level on the next non-live
+; start.
+; `%{USERID}` is the 3.11 template keyword the store expands
+; per user (the dbus/gnome modules use it for their own
+; `/run/user` entries); `system_u` is the same convention they
+; use (the real per-uid dir carries the user's selinux user);
+; the instance name is `[A-Za-z0-9._-]` (validated in the CLI)
+; but `[^/]+` is the conservative spelling.
+(filecon "/run/user/%{USERID}/apse/[^/]+/x(/.*)?" any (system_u object_r apse_xsocket_t ((s0) (s0))))
