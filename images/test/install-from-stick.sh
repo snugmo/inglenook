@@ -107,7 +107,7 @@ run 240 'echo 1 > /proc/sys/kernel/printk; for i in $(seq 60); do blkid -L INGLE
 shells_up() { run 20 'a=$(systemctl is-active inglenook-shell); b=$(systemctl is-active inglenook-shell-serial); [ $a = active ] && [ $b = active ] && echo up'; }
 shells_up | tail -1 | grep -qx up \
   && ok "the installer has a shell on the keyboard and the serial console" || bad "the installer's per-console shells are not both up"
-run 20 "(INSTALL_DISK=/dev/vda INSTALL_ROOT_SIZE=${ROOT_SIZE:-8G} INSTALL_ENCRYPT=$ENCRYPT INSTALL_RECOVERY_KEY=0 INSTALL_USER=alice INSTALL_TOKEN=1 INSTALL_REALNAME='Alice Example' INSTALL_USER_PASSWORD='correct horse battery' INSTALL_YES=1 INSTALL_NO_REBOOT=1${TPM2_PIN:+ INSTALL_TPM2_PIN=yes INSTALL_TPM2_PIN_VALUE=$TPM2_TESTPIN}${FIDO2:+ INSTALL_FIDO2=1}${INSTALL_DEBUG:+ INSTALL_DEBUG=1} setsid inglenook-install > /tmp/install.log 2>&1 &)" >/dev/null
+run 20 "(INSTALL_DISK=/dev/vda INSTALL_ROOT_SIZE=${ROOT_SIZE:-8G} INSTALL_ENCRYPT=$ENCRYPT INSTALL_RECOVERY_KEY=0 INSTALL_USER=alice INSTALL_REALNAME='Alice Example' INSTALL_USER_PASSWORD='correct horse battery' INSTALL_YES=1 INSTALL_NO_REBOOT=1${TPM2_PIN:+ INSTALL_TPM2_PIN=yes INSTALL_TPM2_PIN_VALUE=$TPM2_TESTPIN}${FIDO2:+ INSTALL_FIDO2=1}${INSTALL_DEBUG:+ INSTALL_DEBUG=1} setsid inglenook-install > /tmp/install.log 2>&1 &)" >/dev/null
 # The FIDO2 section runs on the console the user is on: the PIN prompt is a
 # direct TTY read by cryptenroll, and while the LUKS setup runs the
 # ask-password agent is stopped so it cannot swallow the keystrokes - but the
@@ -129,7 +129,7 @@ sleep 3
 n=$(run 30 'udevadm settle; lsblk -dno TRAN | grep -c usb || true' | tail -1)
 [[ $n == 0 ]] && ok "the stick is gone from the installer" || bad "the stick is still there ($n)"
 
-run 3600 'until grep -qE "^==> Installation complete[.]|^ERROR:" /tmp/install.log; do sleep 2; done; grep -E "^==>|^ERROR:|^WARNING:|^    credential:|Installation complete[.]" /tmp/install.log' | tee phases.txt
+run 3600 'until grep -qE "^==> Installation complete[.]|^ERROR:" /tmp/install.log; do sleep 2; done; grep -E "^==>|^ERROR:|^WARNING:|^    record:|Installation complete[.]" /tmp/install.log' | tee phases.txt
 grep -q "^==> Installation complete[.]" phases.txt && ok "inglenook-install finished without the stick" || { bad "the install did not finish"; run 30 'tail -40 /tmp/install.log' ; }
 # the FIDO2 section may have stopped the ask-password agent (it restores it
 # on its way out); the shells must have stayed up and must still be up.
@@ -158,9 +158,10 @@ rm -rf "$B"; mkdir -p "$B"
 mv "$IWORK/target.img" "$B/target.img"
 [[ $ENCRYPT == tpm2 ]] && cp -r "$IWORK/tpm" "$B/tpm"
 cp "$KEY" "$B/key"; ssh-keygen -y -f "$B/key" > "$B/key.pub"; chmod 600 "$B/key"
-# The first-boot wizard of homed must run (it creates the user from the credential), so no
+# The first user was created at install time (the signed record on /var), so the homed
+# wizard auto-skips on this first boot (its ExecCondition): a plain boot, with
 # systemd.firstboot=no (the disk-encryption wizard is a no-op on an installed system).
-VM_CMDLINE="inglenook.tokenenroll=no"
+VM_CMDLINE=
 # A PIN-bound volume asks for the PIN at boot; on this unattended boot only the
 # credential can answer (the console agent would hang), so the boot reaching
 # ssh is itself the check that the PIN path works end to end.
@@ -175,7 +176,7 @@ if [[ ${TPM2_PIN:-0} == 1 ]]; then
   export VM_CREDENTIALS="cryptsetup.tpm2-pin=$TPM2_TESTPIN"
   VM_CMDLINE="$VM_CMDLINE systemd.tpm2_measured_os=1"
 fi
-export VM_FIRSTBOOT=1 VM_CMDLINE
+export VM_CMDLINE
 echo "boot: the installed disk alone"
 "$vm" start net
 "$vm" wait
@@ -236,9 +237,9 @@ check "there is exactly one of each partition (ESP, root, var)" 'lsblk -rno PART
 check "the first user was created" 'homectl list --no-legend | awk "{print \$1}"' alice
 check "the user is in wheel and the password works" 'PASSWORD="correct horse battery" homectl with alice -- id alice | grep -o "10(wheel)"' '10(wheel)'
 check "getent group wheel lists the user (merged sources)" 'getent group wheel' 'wheel:x:10:alice'
-check "the key enrolment was asked for (marker left, wizard skipped by the test)" 'cat /etc/inglenook/enroll-token; systemctl is-enabled inglenook-token-enroll.service' $'alice\nenabled'
+check "the installer left the signed record and the registered key on /var" 'ls /var/lib/systemd/home/ | tr "\n" " "' 'alice.identity alice.public local.private local.public '
 check "the user has subordinate ids for rootless podman" 'grep -c "^alice:" /etc/subuid /etc/subgid | tr "\n" " "' '/etc/subuid:1 /etc/subgid:1 '
-check "the credential with the password is gone" 'ls /etc/credstore | wc -l' 0
+check "no first-user credential in /etc/credstore (the password was never written)" 'ls /etc/credstore | wc -l' 0
 [[ $ENCRYPT != none ]] && check "the home is a plain directory (the root is encrypted)" 'homectl inspect alice | sed -n "s/^ *Storage: //p"' 'directory (no encryption)'
 # The forced-measured boot (TPM2_PIN=1) sets up NvPCR indices; swtpm cannot
 # create them and answers "Device not a stream" (ENXIO), a code

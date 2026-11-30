@@ -1,0 +1,73 @@
+#!/bin/sh
+# inglenook-make-identity: build the systemd-homed record of the first user at install
+# time, while the install still runs in the initrd and no homed daemon is around. It
+# writes two files into the new system's /var/lib/systemd/home (the installer passes
+# the mounted /var volume):
+#   <user>.identity - the record, signed with a one-shot ed25519 key
+#   <user>.public   - that key's public half, a registered homed signing key
+# On the first boot the homed daemon finds both: a record signed by a registered key
+# is accepted even though the daemon does not know the user, and on the user's first
+# login the daemon creates the home itself (allocating the uid) and re-signs the
+# record with its own key, so the one-shot key outlives that moment.
+#
+# The password comes in INSTALL_USER_PASSWORD and never lands on disk: only its
+# hash (openssl passwd -6, sha512-crypt, the format homed's password test accepts)
+# goes into the record. A record with a "secret" section (a plaintext password) is
+# structurally refused by homed, so there is no way this record could carry the
+# password itself.
+#
+# The signed bytes are the record minus its signature, key-sorted and compact:
+# `jq --compact-output --sort-keys`, which is byte-identical to the daemon's own
+# normalization (sd-json sorts object keys by strcmp, outputs compact; a record of
+# strings, integers and booleans has no float or escaping differences between the
+# two).
+set -eu
+
+if [ $# -ne 4 ] || [ -z "${INSTALL_USER_PASSWORD:-}" ]; then
+  printf 'Usage: %s <username> <realname> <storage> <outdir>\n' "${0##*/}" >&2
+  printf 'The password comes in INSTALL_USER_PASSWORD; <realname> and <storage> may be empty.\n' >&2
+  exit 2
+fi
+user=$1 real=$2 storage=$3 outdir=$4
+
+[ -d "$outdir" ] || { printf 'ERROR: %s is not a directory\n' "$outdir" >&2; exit 1; }
+[ ! -e "$outdir/$user.identity" ] || { printf 'ERROR: %s already exists\n' "$outdir/$user.identity" >&2; exit 1; }
+
+umask 077
+tmpdir=$(mktemp -d -t make-identity.XXXXXXXX)
+trap 'shred -zu "$tmpdir"/* 2>/dev/null || true; rmdir "$tmpdir" 2>/dev/null || true' EXIT
+key=$tmpdir/$user.private
+
+# The one-shot signing key: it signs this one record and is destroyed on exit.
+openssl genpkey -algorithm ed25519 -out "$key"
+
+# The record: everything homed needs to create the account from nothing.
+# "disposition: regular" is a real user, not a synthetic one; wheel makes run0
+# work; the mountNo* flags mirror what homed itself puts on a directory home;
+# the home is under /var (on this image /home is a symlink to /var/home).
+# perMachine: [] is not decoration: without the field a later
+# `homectl update --fido2-device=` fails with "Object field 'perMachine' has
+# wrong type null" (systemd issue 39599). storage is "directory" when the root
+# is encrypted (the home already sits inside an encrypted volume); when it is
+# empty, homed's DefaultStorage= applies.
+jq --null-input --compact-output --sort-keys \
+  --arg u "$user" --arg r "$real" --arg s "$storage" \
+  --arg h "$(printf '%s' "$INSTALL_USER_PASSWORD" | openssl passwd -6 -stdin)" \
+  --argjson now $(( $(date +%s) * 1000000 )) \
+  '{userName: $u, disposition: "regular", memberOf: ["wheel"],
+    mountNoDevices: true, mountNoExecute: true, mountNoSuid: true,
+    shell: "/bin/bash", homeDirectory: "/home/" + $u,
+    lastChangeUSec: $now, lastPasswordChangeUSec: $now,
+    perMachine: [], privileged: {hashedPassword: [$h]}}
+   + (if $r != "" then {realName: $r} else {} end)
+   + (if $s != "" then {storage: $s} else {} end)' \
+  > "$tmpdir/$user.identity"
+
+# Sign it (a raw ed25519 signature, what homed's user_record_sign produces) and
+# append the one signature entry; the daemon verifies it against the registered key.
+signature=$(openssl pkeyutl -sign -inkey "$key" -rawin -in "$tmpdir/$user.identity" | base64 --wrap=0)
+pubkey=$(openssl pkey -in "$key" -pubout)
+jq --tab --arg pubkey "$pubkey" --arg sigdata "$signature" \
+  '.signature += [{"data": $sigdata, "key": $pubkey}]' \
+  < "$tmpdir/$user.identity" > "$outdir/$user.identity"
+printf '%s\n' "$pubkey" > "$outdir/$user.public"

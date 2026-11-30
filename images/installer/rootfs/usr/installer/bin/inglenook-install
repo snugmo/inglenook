@@ -36,8 +36,8 @@
 # installed system: the stick's UKI addon, copied to the system's ESP),
 # INSTALL_FIDO2 (1|0: enrol a FIDO2 security key to unlock the encrypted
 # volumes at boot: /var in both variants, the root on the no-tpm variant),
-# INSTALL_TOKEN (1|0: enrol a FIDO2 key for the first user at the first boot), INSTALL_USER / INSTALL_REALNAME / INSTALL_USER_PASSWORD
-# (the first user; INSTALL_NO_USER=1 skips it), INSTALL_YES=1 (assume yes everywhere,
+# INSTALL_USER / INSTALL_REALNAME / INSTALL_USER_PASSWORD (the first user, created at
+# install time; INSTALL_NO_USER=1 skips it), INSTALL_YES=1 (assume yes everywhere,
 # including the wipe), INSTALL_NO_REBOOT=1, INSTALL_TARGET_IMGREF, INSTALL_IMAGE_DIR.
 set -Eeuo pipefail
 # any command that fails unexpectedly says where, with the ERROR: prefix the tests and users look for
@@ -341,15 +341,6 @@ if [ -z "${INSTALL_NO_USER:-}" ]; then
         printf '    The two differ, or are shorter than 8 characters. Try again.\n'; FIRST_PW=
       fi
     done
-    FIRST_TOKEN=0
-    if [ -n "${INSTALL_TOKEN:-}" ]; then FIRST_TOKEN=$INSTALL_TOKEN
-    elif [ -z "${INSTALL_YES:-}" ]; then
-      printf '\n'
-      printf "A FIDO2 security key (YubiKey ...) can unlock %s's account instead of the password.\n" "$FIRST_USER"
-      printf 'The first boot then asks you to insert it and to enter its PIN (set one beforehand);\n'
-      printf 'the password keeps working too.\n'
-      yes_no "Enrol a security key for $FIRST_USER at the first boot?" n && FIRST_TOKEN=1
-    fi
   fi
 fi
 
@@ -614,36 +605,33 @@ for f in "$DEPLOY/etc/machine-id" /target/etc/machine-id; do
   chmod 0444 "$f"
 done
 
-# The first user: a home.create.<name> credential in the new system's /etc/credstore (on the
-# encrypted root, readable by root only). systemd-homed-firstboot creates the account from it
-# on the first boot and the drop-in in the image deletes the file again. The record holds the
-# password hash, and the password itself in "secret" (homed needs it to create the home).
+# The first user: the account is created here, at install time, not left to the first boot.
+# The record goes into the new system's /var/lib/systemd/home (on the /var volume, the
+# scratch mount), so it is encrypted either way, and it carries only the password hash,
+# signed with a one-shot key whose public half sits next to it as a registered homed
+# signing key. On the first boot the homed daemon picks both up: it accepts a record
+# signed by a registered key, and on the user's first login it creates the home itself
+# and re-signs the record with its own key. The password never touches the disk.
 if [ -n "$FIRST_USER" ]; then
-  say "Leaving a credential for the first user '$FIRST_USER'"
-  # the root is encrypted as a whole: a plain directory home; otherwise homed's default (LUKS)
+  say "Creating the first user '$FIRST_USER'"
+  # the root is encrypted as a whole: a plain directory home; otherwise homed's default
   storage=; [ -n "$root_encrypt" ] && storage=directory
-  # perMachine: [] is not decoration: without the field, `homectl update --fido2-device=` on this record
-  # (the first-boot token enrolment) fails with "Object field 'perMachine' has wrong type null".
-  hash=$(printf '%s' "$FIRST_PW" | openssl passwd -6 -stdin)
-  mkdir -p -m 0700 "$DEPLOY/etc/credstore"
-  ( umask 077
-    jq -n --arg u "$FIRST_USER" --arg r "$FIRST_REAL" --arg h "$hash" --arg p "$FIRST_PW" --arg s "$storage" \
-      '{userName: $u, memberOf: ["wheel"], shell: "/bin/bash", perMachine: [], privileged: {hashedPassword: [$h]}, secret: {password: [$p]}}
-       + (if $r != "" then {realName: $r} else {} end) + (if $s != "" then {storage: $s} else {} end)' \
-      > "$DEPLOY/etc/credstore/home.create.$FIRST_USER" )
-  [ -s "$DEPLOY/etc/credstore/home.create.$FIRST_USER" ] || die "Could not write the first user's credential."
+  mkdir -p -m 0700 /scratch/lib/systemd/home
+  INSTALL_USER_PASSWORD="$FIRST_PW" "$IN/bin/inglenook-make-identity" \
+    "$FIRST_USER" "$FIRST_REAL" "$storage" /scratch/lib/systemd/home
+  [ -s /scratch/lib/systemd/home/"$FIRST_USER".identity ] || die "Could not write the first user's record."
   # Rootless podman and buildah need subordinate id ranges; a homed account gets none by itself.
   for f in subuid subgid; do printf '%s:524288:65536\n' "$FIRST_USER" >> "$DEPLOY/etc/$f"; done
-  if [ "${FIRST_TOKEN:-0}" = 1 ]; then
-    mkdir -p "$DEPLOY/etc/inglenook"; printf '%s\n' "$FIRST_USER" > "$DEPLOY/etc/inglenook/enroll-token"
-  fi
   # label them like the initrd's etc-restore does: strip the deployment prefix so the path matches /etc/...
-  label_targets=("$DEPLOY/etc/selinux/targeted/contexts/files/file_contexts" "$DEPLOY/etc/machine-id" "$DEPLOY/etc/credstore" "$DEPLOY/etc/subuid" "$DEPLOY/etc/subgid")
-  [ -d "$DEPLOY/etc/inglenook" ] && label_targets+=("$DEPLOY/etc/inglenook")
-  setfiles -m -F -r "$DEPLOY" -c "$DEPLOY"/etc/selinux/targeted/policy/policy.* "${label_targets[@]}" \
-    || warn "Could not label the credential; the first boot may log SELinux denials."
-  printf '    credential: %s\n' "$(ls -ldZ "$DEPLOY/etc/credstore/home.create.$FIRST_USER" | cut -c1-120)"
-  [ -n "$root_encrypt" ] || warn "The disk is not encrypted: the password sits in /etc/credstore until the first boot deletes it."
+  setfiles -m -F -r "$DEPLOY" -c "$DEPLOY"/etc/selinux/targeted/policy/policy.* \
+    "$DEPLOY/etc/selinux/targeted/contexts/files/file_contexts" "$DEPLOY/etc/machine-id" "$DEPLOY/etc/subuid" "$DEPLOY/etc/subgid" \
+    || warn "Could not label the machine id and the id ranges; the first boot may log SELinux denials."
+  # the record lives on /var (no deployment prefix to strip): the first boot's initrd
+  # relabels a fresh /var wholesale, this is the same belt and braces
+  setfiles -m -F -c "$DEPLOY"/etc/selinux/targeted/policy/policy.* \
+    "$DEPLOY"/etc/selinux/targeted/contexts/files/file_contexts /scratch/lib/systemd/home \
+    || warn "Could not label the first user's record; the first boot may log SELinux denials."
+  printf '    record: %s\n' "$(ls -ldZ /scratch/lib/systemd/home/"$FIRST_USER".identity | cut -c1-120)"
 fi
 if [ -d /sys/firmware/efi/efivars ] && command -v efibootmgr >/dev/null; then
   efibootmgr --quiet --create --disk "$DISK" --part 1 --label Inglenook --loader '\EFI\systemd\systemd-bootx64.efi' \
@@ -689,6 +677,8 @@ fi
 printf '\n'
 if [ -n "$FIRST_USER" ]; then
   printf "  Log in as '%s' after the first boot; use run0 for administrative tasks.\n" "$FIRST_USER"
+  printf "  A FIDO2 key for the account can be added later (while logged in) with:\n"
+  printf "  homectl update %s --fido2-device=auto --fido2-with-client-pin=yes --fido2-with-user-presence=yes\n" "$FIRST_USER"
 else
   printf '  The first boot asks for the first user on the console; without one nobody can log in.\n'
 fi
