@@ -7,12 +7,13 @@
 ARG FEDORA_VERSION=45
 
 # apse (unprivileged in-process sandbox for GUI apps on a wlroots Wayland
-# desktop) has no releases or published binary, so it is built here from a
-# pinned commit; the tarball is pinned by SHA-256 and Cargo.lock by --locked.
-# Only the binary is copied into the image (below).
+# desktop) is built here from a pinned release tag; the tarball is pinned by
+# SHA-256 and Cargo.lock by --locked. The release's prebuilt binary is not
+# used (it is amd64-only); only the binary we build is copied into the image
+# (below).
 FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS apse-build
-ADD --checksum=sha256:153e39b66b6bb82a479c20b3b6f17e05b514ad543bd07f88200feb48efa302f0 \
-    https://github.com/snugmo/apse/archive/92bbbf2f725c2e5c3fe0c5d03bb21ccc2293215b.tar.gz /tmp/apse.tar.gz
+ADD --checksum=sha256:ae604ce41bb640b5ee9d15ccbfae5ad90956e2adab66b14ac4fbb4ab63dd0076 \
+    https://github.com/snugmo/apse/archive/v0.3.0.tar.gz /tmp/apse.tar.gz
 RUN dnf -y install cargo gcc && mkdir /src \
  && tar -xzf /tmp/apse.tar.gz -C /src --strip-components=1 \
  && cd /src && cargo build --release --locked

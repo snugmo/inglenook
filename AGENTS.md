@@ -181,9 +181,10 @@ reasoning) and, where relevant, the topic docs.
     `splash`/`quiet` (text mode with the boot messages); add them to `KARGS`
     for the graphical splash. Details: docs/bootc.md.
 6c. **apse** (github.com/snugmo/apse) — the in-process sandbox for GUI apps
-    on the Sway desktop (successor to wlsctx) — has no releases, so the
-    `apse-build` stage builds it with cargo from a commit pinned by tarball
-    SHA-256 (`--locked`); only `/usr/bin/apse` goes into the image. Its
+    on the Sway desktop (successor to wlsctx) — the `apse-build` stage builds
+    it with cargo from a release tag pinned by tarball SHA-256 (`--locked`;
+    the release's prebuilt binary is amd64-only, so we build our own); only
+    `/usr/bin/apse` goes into the image. Its
     SELinux module is vendored next to `inglenook.cil` (same `semodule -n -i`;
     it needs `flatpak_home_t`, so flatpak-selinux stays in the desktop dnf)
     and `restorecon /usr/bin/apse` on a deployed system starts the confined

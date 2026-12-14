@@ -131,10 +131,10 @@ flow), to be added to `images/build.sh` rather than a second `Containerfile`.
 - **apse** (github.com/snugmo/apse) — the unprivileged in-process sandbox for
   GUI apps on the Sway desktop (namespaces + a rebuilt rootfs + Landlock/
   seccomp via the nono crate, and `wp_security_context_v1`-tagged Wayland
-  sockets; the successor to wlsctx) — has no releases, so the `apse-build`
-  stage at the top of the Containerfile builds the binary with cargo from a
-  commit pinned by tarball SHA-256 (`--locked`); only `/usr/bin/apse` goes
-  into the image. Its SELinux module is vendored at
+  sockets; the successor to wlsctx) — the `apse-build` stage at the top of
+  the Containerfile builds the binary with cargo from a release tag pinned
+  by tarball SHA-256 (`--locked`; the release's prebuilt binary is
+  amd64-only, so we build our own); only `/usr/bin/apse` goes into the image. Its SELinux module is vendored at
   `rootfs/usr/share/inglenook/selinux/apse.cil` (the same pin the stage builds
   from) and is installed into the policy store by the same `semodule -n -i`
   as `inglenook.cil`; the factory /etc snapshot carries the store, so on a
